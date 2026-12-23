@@ -1,7 +1,9 @@
 # Phase 13, slice B — the many-particle cell past full
 
-**Status: predictions registered 2026-12-23, before the engine changes.** Plan:
-`phase-13-past-full.md`; slice A's score is in its addendum. `SNAPSHOT_VERSION` 31 → 32.
+**Status: BUILT and SCORED 2026-12-23 (§"The score"): nine of eleven predictions met; runaway at 1C
+and 3C missed (the cell sheds the heat; 5C ignites), and the hand-over between particles is real but
+too quick for a trajectory to show.** Predictions registered the same day, before the engine changed.
+Plan: `phase-13-past-full.md`. `SNAPSHOT_VERSION` 31 → 32. Next: slice C, the `Dfn`.
 
 ## What slice A does not carry over
 
@@ -74,3 +76,49 @@ is left as it is; how far a particle goes past it is measured and recorded.
     computed there).
 11. **`U_ox`'s sizing rule holds on this cell**: the highest positive potential its window reaches at
     its rated 1C charge is at least 0.2 V under 4.57 V.
+
+## The score
+
+`sim-data/tests/overcharge_ensemble.rs`, two unit tests in `ensemble.rs`, and the suite. The figures
+are what they print, on the shipped LFP cell, 20 particles, σ 0.2, seed 9.
+
+1. **Met.** Every golden and every test outside the overcharge regime passes unchanged. The one-particle
+   comparison is back to 200 steps and bit for bit the `Spm`; the hard charge's bound is now 0. Beside
+   the suite, 240 runs were hashed over every step's telemetry against the engine before the slice
+   (LFP and LG M50, 20 particles, one and two cells, five demands, 0 s to 5 min): 238 identical, and
+   the two that part are the 5 min charges driven past full, which the old engine flagged
+   `SURFACE_OUT_OF_RANGE`.
+2. **Met.** Pushed 1.2 A·h from 0.95: worst 0 outside, no surface flag, no unconverged step.
+3. **Met.** 5.8e-13 (1C) and 5.5e-14 (3C) of the charge passed; 0.66 and 0.41 without the metal and the
+   oxidised moles.
+4. **Met.** 0.006 J out of 20.0 kJ of heat at 1C, 0.015 of 21.1 kJ at 3C.
+5. **Half met, half missed as worded.** The electrolyte oxidised only with all 20 at their edges. But
+   no step of a trajectory showed one particle held and the electrolyte idle, down to 0.02 s: they
+   reach the edge together. A particle's share settles on its edge — its diffusion limit — while its
+   surface is still emptying, so the handing-over is done by the potential before anyone is held.
+   At one instant, sweeping the current finds the order: 1, 2, … 15 particles held, nothing oxidised,
+   within 3e-6 of the current at which the oxidation starts
+   (`a_held_particle_hands_on_before_the_electrolyte_oxidises`).
+6. **Missed.** No runaway at 1C (332 K) or 3C (402 K): the overcharge makes about 12 W and 37 W, an
+   exposed cell sheds 0.35 W/K, and onset is 125 K up. **At 5C it ignites, after 364 s.** The
+   prediction carried the LG M50's result over without this sum. The heat is the outlets' own; what
+   an LFP cell needs to ignite on it is a high rate or less cooling. The phase's exit ("reaches
+   runaway … under a thermal network") holds for this model at 5C, not at every rate.
+7. **Met.** The discharge reaches the cut-off in 3660 s, converged on every step, the metal first and
+   none left.
+8. **Met**, and the 1 h discharge that was not barred converged too: 0 unconverged of 36 steps.
+9. **Met**, at 1, 5, 37.5 and 300 s, charging, resting and discharging; and a read where no time passes
+   after each reads the step's own voltage to 1 µV.
+10. **Met.** COST
+11. **Met.** 3.838 V at 1C, 0.73 V under the onset.
+
+**Also measured.** The LG M50 as twenty particles reaches the onset *before* its particles are empty
+and shares the current between them and the electrolyte for 1402 of 1816 one-second steps: inside its
+edges, book closed to 2e-12, a snapshot taken there continuing bit for bit, and the same at 60 s steps.
+A 1C charge across full on the thermal network ends 900 s later at 329.45 K in 1 s steps and within
+1 K of that up to 300 s steps; one 900 s step reads 4.3 K low, the heat having started partway
+through it. **The other edge** — a full particle on a discharge — is not reached: over a full discharge
+at 1C and 3C no shell passed 0.959 of `c_max`, because this cell's graphite runs out first.
+
+**An LFP cell does not discharge itself through the oxidation** as the LG M50 does (slice A's
+addendum): its emptied positive rests near 3.7 V, far under the onset.

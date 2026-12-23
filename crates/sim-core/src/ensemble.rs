@@ -33,6 +33,14 @@
 //! into a 30 mV one. A split that does not solve at the fixed count is flagged
 //! ([`EventFlags::SOLVE_UNCONVERGED`]), not retried finer.
 //!
+//! # Past full
+//! Since Phase 13 slice B (`docs/plans/phase-13-slice-b-ensemble.md`) a particle carries no
+//! more charge than takes it to its own edge. The negative is the single-particle model's:
+//! past its edge lithium deposits as metal. A positive particle at empty is held there and
+//! its neighbours take the surplus, because the shared potential rises until they do; only
+//! when that potential passes the electrolyte's onset, or no particle has room left, does the
+//! electrolyte oxidise ([`divide_positive`]).
+//!
 //! # One particle is the single-particle model, bit for bit
 //! With `N = 1`, no size spread and a table potential, every expression here reduces to the
 //! one [`crate::spm`] evaluates, in the same order: one particle carries the whole current,
@@ -50,8 +58,8 @@ use crate::math;
 use crate::noise;
 use crate::spm::{
     self, clamp_surface, diffuse, energy_potential, forward_sweep, mean_concentration, ocp_at,
-    overpotential, surface_from_outer, window_fraction_neg, window_fraction_pos, Geometry,
-    OuterShell, Side, Working, FARADAY_C_PER_MOL, MAX_SHELLS, SURFACE_EDGE,
+    overpotential, surface_from_outer, window_fraction_neg, window_fraction_pos, Division,
+    Geometry, OuterShell, Side, Working, FARADAY_C_PER_MOL, MAX_SHELLS, SURFACE_EDGE,
 };
 
 /// Fewest particles a positive electrode may be split into. One is the single-particle
@@ -65,6 +73,10 @@ pub const MIN_PARTICLES: usize = 1;
 /// spike measured up to 100 particles on the half-cell and 40 on the full cell; 20 is what
 /// the plan builds on.
 pub const MAX_PARTICLES: usize = 64;
+
+/// The length of the rows a split works on: every particle, and the electrolyte's oxidation as
+/// one more branch past full ([`held_split`]).
+const SLOTS: usize = MAX_PARTICLES + 1;
 
 /// Longest sub-step \[s\] a step of a many-particle cell is cut into.
 ///
@@ -145,6 +157,24 @@ pub struct EnsembleState {
     /// The share of [`Self::i_last`] \[A\] the reversal carried rather than the particles.
     /// See [`crate::SpmState::i_reversal_last`].
     pub i_reversal_last: f64,
+    /// Lithium \[mol\] deposited as metal on the full negative and not yet stripped back. See
+    /// [`crate::SpmState::metal_mol`].
+    #[serde(default)]
+    pub metal_mol: f64,
+    /// Electrolyte oxidised at the positive since the cell was built, in moles of the
+    /// lithium-equivalent cation it released \[mol\]. See [`crate::SpmState::oxidised_mol`].
+    #[serde(default)]
+    pub oxidised_mol: f64,
+    /// The share of [`Self::i_last`] \[A, discharge-positive\] the deposition carried. See
+    /// [`crate::SpmState::i_deposit_last`].
+    #[serde(default)]
+    pub i_deposit_last: f64,
+    /// The share of [`Self::i_last`] \[A, discharge-positive, `<= 0`\] the electrolyte's
+    /// oxidation carried over the **last sub-step** of the last step, as
+    /// [`Self::i_particles_last`] is that sub-step's: together they are the current the
+    /// positive's potential was left at.
+    #[serde(default)]
+    pub i_oxidise_last: f64,
 }
 
 impl EnsembleState {
@@ -173,6 +203,10 @@ impl EnsembleState {
             i_last: 0.0,
             soc_deficit: 0.0,
             i_reversal_last: 0.0,
+            metal_mol: 0.0,
+            oxidised_mol: 0.0,
+            i_deposit_last: 0.0,
+            i_oxidise_last: 0.0,
         }
     }
 }
@@ -251,6 +285,22 @@ struct Particles {
     /// Each particle's share of the electrode's whole surface area. What the reversal's
     /// current is spread by past empty (see [`solve_split`]); unused at `N = 1`.
     weight: [f64; MAX_PARTICLES],
+}
+
+/// This cell's [`Working`] and [`Particles`], with the positive's area in the `Working` the
+/// one its particles actually have: the electrolyte oxidises over that
+/// ([`spm::oxidation_current`]), and a spread of radii moves it from the chemistry's. One
+/// particle at the chemistry's radius has the chemistry's area, to the bit.
+fn resolve<'a>(
+    s: &EnsembleState,
+    spm: &'a SpmParams,
+    eff_r0_factor: f64,
+    eff_capacity_ah: f64,
+) -> (Working<'a>, Particles) {
+    let mut w = Working::new(spm, s.temp_k, eff_r0_factor, eff_capacity_ah);
+    let pp = Particles::of(&w, s);
+    w.pos.g.area_m2 = pp.area_m2[..pp.n].iter().fold(0.0, |a, &b| a + b);
+    (w, pp)
 }
 
 impl Particles {
@@ -389,21 +439,7 @@ fn solve_split(
     x: &mut [f64],
 ) -> Split {
     let n = pp.n;
-    let v_at = |k: usize, xk: f64| {
-        let side = pp.side(w, k);
-        let j = pp.j(w, k, xk);
-        // One particle's weight is 1 and its share is `i_p`, so this is `i − 0`: exactly `i`.
-        let kin = i * pp.weight[k] - (i_p * pp.weight[k] - xk);
-        pos_half(
-            w,
-            &side,
-            outers[k].at(j),
-            pp.shells,
-            pp.radius_m[k],
-            j,
-            -kin / pp.area_m2[k],
-        )
-    };
+    let v_at = |k: usize, xk: f64| particle_potential(w, pp, outers, (i_p, i), k, xk);
     if n == 1 {
         x[0] = i_p;
         return Split {
@@ -451,6 +487,354 @@ fn solve_split(
     }
 }
 
+/// Particle `k`'s potential \[V\] when it carries `xk` of the particles' current `i_p` on a cell
+/// carrying `i` — see [`solve_split`] for how the reversal's `i − i_p` is spread.
+fn particle_potential(
+    w: &Working<'_>,
+    pp: &Particles,
+    outers: &[OuterShell],
+    (i_p, i): (f64, f64),
+    k: usize,
+    xk: f64,
+) -> f64 {
+    let side = pp.side(w, k);
+    let j = pp.j(w, k, xk);
+    // One particle's weight is 1 and its share is `i_p`, so this is `i − 0`: exactly `i`.
+    let kin = i * pp.weight[k] - (i_p * pp.weight[k] - xk);
+    pos_half(
+        w,
+        &side,
+        outers[k].at(j),
+        pp.shells,
+        pp.radius_m[k],
+        j,
+        -kin / pp.area_m2[k],
+    )
+}
+
+/// How the positive electrode carries a (sub-)step: the shared potential \[V\], what the
+/// electrolyte's oxidation took \[A, `<= 0`\], and whether the split converged. The particles'
+/// shares go to the caller's buffer and add up to `i_p − i_ox`.
+#[derive(Clone, Copy, Debug)]
+struct Positive {
+    phi: f64,
+    i_ox: f64,
+    converged: bool,
+}
+
+/// [`solve_split`] with every particle held at its own edge and the electrolyte taking what
+/// none of them can: the shares, the oxidation and the shared potential over a (sub-)step of
+/// `h > 0` seconds from the profiles `c_pos`.
+///
+/// Particle `k` carries `x_k(φ) = max(e_k, its intercalation current at φ)` with `e_k` its
+/// [`spm::charge_edge`], the electrolyte `i_ox(φ)`, and the answer is the root of
+/// `Σ x_k(φ) + i_ox(φ) = i_p`, which is unique because every term falls with `φ`.
+///
+/// Where the plain split leaves every share inside its edge and the potential at or below the
+/// onset — everywhere short of full — its answer is returned untouched. The edges are computed
+/// for every particle on a charge and for a charging particle alone otherwise.
+///
+/// One particle divides as the single-particle model does ([`spm::divide_positive`]).
+#[allow(clippy::too_many_arguments)]
+fn divide_positive(
+    w: &Working<'_>,
+    pp: &Particles,
+    outers: &[OuterShell],
+    c_pos: &[f64],
+    (i_p, i): (f64, f64),
+    h: f64,
+    seed: &[f64],
+    x: &mut [f64],
+) -> Positive {
+    let c_max = w.pos.p.c_max_mol_per_m3;
+    let edge = |k: usize| {
+        let o = outers[k];
+        let r_p = pp.radius_m[k];
+        let dr = r_p / pp.shells as f64;
+        spm::charge_edge(
+            ((o.t - o.m) / o.d, o.k / o.d + 0.5 * dr / w.pos.d_s),
+            mean_concentration(pp.profile(c_pos, k)),
+            (SURFACE_EDGE * c_max, 0.0),
+            pp.j(w, k, 1.0),
+            r_p,
+            h,
+        )
+    };
+    if pp.n == 1 {
+        let plain = solve_split(w, pp, outers, i_p, i, seed, x);
+        let e_p = if i_p < 0.0 {
+            edge(0)
+        } else {
+            f64::NEG_INFINITY
+        };
+        let rev = i - i_p;
+        let phi = |xk: f64| {
+            let k = if rev == 0.0 { xk } else { xk + rev };
+            let j = pp.j(w, 0, xk);
+            pos_half(
+                w,
+                &pp.side(w, 0),
+                outers[0].at(j),
+                pp.shells,
+                pp.radius_m[0],
+                j,
+                -k / pp.area_m2[0],
+            )
+        };
+        let (i_pp, i_ox) = spm::divide_positive(w, phi, e_p, i_p, plain.phi);
+        if i_ox != 0.0 {
+            x[0] = i_pp;
+        }
+        return Positive {
+            phi: if i_ox != 0.0 {
+                spm::oxidation_potential(w, i_ox)
+            } else {
+                plain.phi
+            },
+            i_ox,
+            converged: true,
+        };
+    }
+    // A particle the last step left a rounding past its edge carries nothing more, rather
+    // than being asked for lithium back.
+    let edge = |k: usize| edge(k).min(0.0);
+    split_within(w, pp, outers, edge, (i_p, i), seed, x, true)
+}
+
+/// [`divide_positive`]'s split for two or more particles, on any set of edges: the step's, or
+/// the stored surfaces' on a read where no time passes, which holds the oxidation's current
+/// itself and so asks for none here (`oxidise` false).
+#[allow(clippy::too_many_arguments)]
+fn split_within(
+    w: &Working<'_>,
+    pp: &Particles,
+    outers: &[OuterShell],
+    edge: impl Fn(usize) -> f64,
+    (i_p, i): (f64, f64),
+    seed: &[f64],
+    x: &mut [f64],
+    oxidise: bool,
+) -> Positive {
+    let n = pp.n;
+    let onset = if oxidise {
+        w.spm.overcharge.oxidation_onset_v
+    } else {
+        f64::INFINITY
+    };
+    let mut e = [f64::NEG_INFINITY; MAX_PARTICLES];
+    let mut sum_e = f64::NEG_INFINITY;
+    if i_p < 0.0 {
+        sum_e = 0.0;
+        for (k, ek) in e.iter_mut().enumerate().take(n) {
+            *ek = edge(k);
+            sum_e += *ek;
+        }
+    }
+    // Do the particles have room for the whole current between them?
+    let room = sum_e < i_p;
+    let mut phi = f64::INFINITY;
+    if room {
+        let plain = solve_split(w, pp, outers, i_p, i, seed, x);
+        let inside = if i_p < 0.0 {
+            (0..n).all(|k| x[k] >= e[k])
+        } else {
+            (0..n).all(|k| x[k] >= 0.0 || x[k] >= edge(k))
+        };
+        if (inside || !plain.phi.is_finite()) && (plain.phi.is_nan() || plain.phi <= onset) {
+            return Positive {
+                phi: plain.phi,
+                i_ox: 0.0,
+                converged: plain.converged,
+            };
+        }
+        if i_p >= 0.0 {
+            for (k, ek) in e.iter_mut().enumerate().take(n) {
+                *ek = edge(k);
+            }
+            sum_e = e[..n].iter().sum();
+        }
+        let (p, converged) = if inside {
+            (plain.phi, plain.converged)
+        } else {
+            held_split(w, pp, outers, &e, (i_p, i), seed, None, x)
+        };
+        if p <= onset {
+            return Positive {
+                phi: p,
+                i_ox: 0.0,
+                converged,
+            };
+        }
+        phi = p;
+    }
+    if !oxidise {
+        // A read whose current the stored surfaces cannot carry between them — by rounding, or
+        // by a difference quotient's step past a cell held at every edge: spread what is left.
+        for k in 0..n {
+            x[k] = e[k] + (i_p - sum_e) * pp.weight[k];
+        }
+        let v = |k: usize| particle_potential(w, pp, outers, (i_p, i), k, x[k]);
+        return Positive {
+            phi: (0..n).map(v).fold(f64::NEG_INFINITY, f64::max),
+            i_ox: 0.0,
+            converged: true,
+        };
+    }
+    // Every particle at its edge and the electrolyte carrying the rest, in closed form — right
+    // exactly when its potential is past what each particle has at its own edge.
+    let rest = i_p - sum_e;
+    if rest < 0.0 {
+        let p = spm::oxidation_potential(w, rest);
+        if (0..n).all(|k| particle_potential(w, pp, outers, (i_p, i), k, e[k]) <= p) {
+            x[..n].copy_from_slice(&e[..n]);
+            return Positive {
+                phi: p,
+                i_ox: rest,
+                converged: p.is_finite(),
+            };
+        }
+    }
+    let ox0 = if phi.is_finite() {
+        spm::oxidation_current(w, phi).max(i_p.min(0.0) - w.capacity_ah)
+    } else {
+        rest
+    };
+    let ox0 = ox0.min(-1.0e-6 * w.capacity_ah);
+    let mut full = [0.0_f64; SLOTS];
+    let (_, converged) = held_split(w, pp, outers, &e, (i_p, i), seed, Some(ox0), &mut full);
+    x[..n].copy_from_slice(&full[..n]);
+    let i_ox = full[n];
+    let phi = spm::oxidation_potential(w, i_ox);
+    Positive {
+        phi,
+        i_ox,
+        converged: converged && phi.is_finite(),
+    }
+}
+
+/// The split with the particles past their edges `e` held there: solve the free ones, hold
+/// every one whose share came out past its edge, and solve again. Holding a particle raises
+/// the shared potential, so none already held would come free and the held set only grows: at
+/// most `n + 1` rounds. Writes every share to `x` and returns the shared potential \[V\] and
+/// whether the last round converged.
+///
+/// `oxidation` puts the electrolyte in as one more free branch, seeded at that current \[A,
+/// `< 0`\], its share written to `x[n]`. Its potential is its own law's inverse; at a current
+/// it cannot carry (`>= 0`) the branch falls steeply below the onset, so the search is always
+/// sent back to where the law is defined.
+#[allow(clippy::too_many_arguments)]
+fn held_split(
+    w: &Working<'_>,
+    pp: &Particles,
+    outers: &[OuterShell],
+    e: &[f64],
+    (i_p, i): (f64, f64),
+    seed: &[f64],
+    oxidation: Option<f64>,
+    x: &mut [f64],
+) -> (f64, bool) {
+    let n = pp.n;
+    let onset = w.spm.overcharge.oxidation_onset_v;
+    let v_of = |k: usize, xk: f64| {
+        if k < n {
+            particle_potential(w, pp, outers, (i_p, i), k, xk)
+        } else if xk < 0.0 {
+            spm::oxidation_potential(w, xk)
+        } else {
+            onset - xk
+        }
+    };
+    let hx = 1.0e-6 * w.capacity_ah / n as f64;
+    let slope_of = |k: usize, xk: f64| {
+        let rk = if k < n {
+            -(v_of(k, xk + hx) - v_of(k, xk - hx)) / (2.0 * hx)
+        } else if xk < 0.0 {
+            // The law's own slope: a difference across the onset would straddle its end.
+            let oc = &w.spm.overcharge;
+            let af = oc.oxidation_transfer_coefficient * spm::f_over_rt(w.temp_k);
+            let u = af * (spm::oxidation_potential(w, xk) - onset);
+            1.0 / (w.pos.g.area_m2 * oc.oxidation_exchange_a_per_m2 * af * math::exp_m1(u))
+        } else {
+            1.0
+        };
+        if rk.is_finite() && rk > R_FLOOR_OHMS {
+            rk
+        } else {
+            R_FLOOR_OHMS
+        }
+    };
+    let tol = SPLIT_TOL_A_PER_AH * w.capacity_ah;
+    let mut held = [false; MAX_PARTICLES];
+    loop {
+        // The free branches, the particles first and the electrolyte last.
+        let mut free = [0_usize; SLOTS];
+        let (mut nf, mut target, mut seed_sum, mut weight) = (0, i_p, 0.0, 0.0);
+        for k in 0..n {
+            if held[k] {
+                x[k] = e[k];
+                target -= e[k];
+            } else {
+                free[nf] = k;
+                nf += 1;
+                seed_sum += seed[k];
+                weight += pp.weight[k];
+            }
+        }
+        let particles = nf;
+        if let Some(ox) = oxidation {
+            if particles == 0 {
+                x[n] = target;
+                return (spm::oxidation_potential(w, target), target < 0.0);
+            }
+            free[nf] = n;
+            nf += 1;
+            seed_sum += ox;
+        } else if particles == 0 {
+            // No room for the current at all; the caller asks only where there is some, so
+            // this is rounding on the last particle's edge.
+            return (f64::INFINITY, true);
+        }
+        let mut start = [0.0_f64; SLOTS];
+        for (at, &k) in start.iter_mut().zip(&free[..nf]) {
+            *at = if k < n {
+                seed[k] + (target - seed_sum) * pp.weight[k] / weight
+            } else {
+                oxidation.unwrap_or(0.0)
+            };
+        }
+        let v_at = |j: usize, xj: f64| v_of(free[j], xj);
+        let slope = |j: usize, xj: f64| slope_of(free[j], xj);
+        let mut y = start;
+        let mut converged = tangent_passes(&v_at, &slope, nf, target, tol, &mut y);
+        if !converged {
+            y = start;
+            converged = bracketed_split(&v_at, &slope, nf, target, tol, &mut y);
+        }
+        // The last free particle's share from the others', so the sum is exact to rounding.
+        let others: f64 = (0..nf).filter(|&j| j != particles - 1).map(|j| y[j]).sum();
+        y[particles - 1] = target - others;
+        let mut any = false;
+        for j in 0..particles {
+            if y[j] < e[free[j]] {
+                held[free[j]] = true;
+                any = true;
+            }
+        }
+        if any {
+            continue;
+        }
+        let (mut sum_vr, mut sum_inv) = (0.0, 0.0);
+        for (j, &yj) in y.iter().enumerate().take(nf) {
+            x[free[j]] = yj;
+            let rj = slope(j, yj);
+            sum_vr += v_at(j, yj) / rj;
+            sum_inv += 1.0 / rj;
+        }
+        let phi = sum_vr / sum_inv;
+        return (phi, converged && phi.is_finite());
+    }
+}
+
 /// Most tangent passes [`solve_split`] tries before it hands the split to
 /// [`bracketed_split`]. A seed from the last step's shares converges in two or three; a
 /// pass that is still moving after this many is diverging, not converging slowly.
@@ -468,8 +852,8 @@ fn tangent_passes(
     tol: f64,
     x: &mut [f64],
 ) -> bool {
-    let mut v = [0.0_f64; MAX_PARTICLES];
-    let mut r = [R_FLOOR_OHMS; MAX_PARTICLES];
+    let mut v = [0.0_f64; SLOTS];
+    let mut r = [R_FLOOR_OHMS; SLOTS];
     let mut last_moved = f64::INFINITY;
     for _ in 0..TANGENT_PASS_CAP {
         let (mut sum_vr, mut sum_inv, mut sum_x) = (0.0, 0.0, 0.0);
@@ -521,7 +905,7 @@ fn bracketed_split(
 ) -> bool {
     // The potential the seed's tangents agree on: where the outer search starts.
     let (mut sum_vr, mut sum_inv, mut sum_x) = (0.0, 0.0, 0.0);
-    let mut r = [R_FLOOR_OHMS; MAX_PARTICLES];
+    let mut r = [R_FLOOR_OHMS; SLOTS];
     for k in 0..n {
         r[k] = slope(k, x[k]);
         sum_vr += v_at(k, x[k]) / r[k];
@@ -671,6 +1055,10 @@ fn root_falling(f: impl Fn(f64) -> f64, x0: f64, step: f64, tol: f64) -> f64 {
 ///
 /// The probe and the advance both come through here with the same inputs, so the curve the
 /// pack converges on and the step the cell then takes are the same arithmetic.
+///
+/// What the electrolyte oxidised is summed over the sub-steps, and so — where `commit` asks for
+/// the step and one may oxidise — is the electrode's heat: the shares change inside such a
+/// step, so its two ends do not say what its middle made.
 #[allow(clippy::too_many_arguments)]
 fn march_positive(
     w: &Working<'_>,
@@ -682,16 +1070,21 @@ fn march_positive(
     seed: &[f64],
     x: &mut [f64],
     commit: bool,
-) -> Split {
+) -> March {
     let n = pp.n;
     let sh = pp.shells;
     let mut outers = [stored_shell(0.0); MAX_PARTICLES];
     outers[..n].copy_from_slice(&first[..n]);
     let mut seeds = [0.0_f64; MAX_PARTICLES];
     seeds[..n].copy_from_slice(&seed[..n]);
-    let mut out = Split {
-        phi: 0.0,
-        converged: true,
+    let mut out = March {
+        end: Positive {
+            phi: 0.0,
+            i_ox: 0.0,
+            converged: true,
+        },
+        oxidised_as: 0.0,
+        heat_j: 0.0,
     };
     for sub in 0..m {
         if sub > 0 {
@@ -699,11 +1092,14 @@ fn march_positive(
                 outers[k] = sweep(&c_pos[k * sh..(k + 1) * sh], pp.radius_m[k], w.pos.d_s, h);
             }
         }
-        let split = solve_split(w, pp, &outers[..n], i_p, i, &seeds[..n], x);
-        out = Split {
-            phi: split.phi,
-            converged: out.converged && split.converged,
+        let split = divide_positive(w, pp, &outers[..n], c_pos, (i_p, i), h, &seeds[..n], x);
+        out.end = Positive {
+            converged: out.end.converged && split.converged,
+            ..split
         };
+        if split.i_ox != 0.0 {
+            out.oxidised_as += split.i_ox * h;
+        }
         if sub + 1 < m || commit {
             for k in 0..n {
                 let j = pp.j(w, k, x[k]);
@@ -716,9 +1112,48 @@ fn march_positive(
                 );
             }
         }
+        if commit && m > 1 && (i_p < 0.0 || out.oxidised_as != 0.0) {
+            out.heat_j += h * positive_heat_w(w, pp, c_pos, x, &split);
+        }
         seeds[..n].copy_from_slice(&x[..n]);
     }
     out
+}
+
+/// What [`march_positive`] answers: the last sub-step's split, the charge the electrolyte's
+/// oxidation carried over the step \[A·s, discharge-positive, `<= 0`\], and the positive
+/// electrode's heat over it \[J\], where it was asked for.
+#[derive(Clone, Copy, Debug)]
+struct March {
+    end: Positive,
+    oxidised_as: f64,
+    heat_j: f64,
+}
+
+/// The positive electrode's heat \[W\] under the shares `x` at the potential of `split`:
+/// `Σ x_k·(U_k − T·∂U_k/∂T − φ)` for the lithium the particles took, each at its own bulk, and
+/// `−i_ox·φ` for the electrolyte, whose products store nothing. The reversible heat is in it.
+fn positive_heat_w(
+    w: &Working<'_>,
+    pp: &Particles,
+    c_pos: &[f64],
+    x: &[f64],
+    split: &Positive,
+) -> f64 {
+    let kt_v = GAS_CONSTANT_J_PER_MOL_K * w.temp_k / FARADAY_C_PER_MOL;
+    let mut q = -split.i_ox * split.phi;
+    for (k, &xk) in x.iter().enumerate().take(pp.n) {
+        let y = mean_concentration(pp.profile(c_pos, k)) / w.pos.p.c_max_mol_per_m3;
+        let u = match &w.pos.p.regular_solution {
+            None => energy_potential(w.pos.p, y, w.spm.t_ref_k),
+            Some(_) => {
+                let c = y.clamp(SURFACE_EDGE, 1.0 - SURFACE_EDGE);
+                positive_ocp(w.pos.p, w.temp_k, w.spm.t_ref_k, y) + kt_v * math::ln(c / (1.0 - c))
+            }
+        };
+        q += xk * (u - split.phi);
+    }
+    q
 }
 
 /// The negative particle's outer shell \[mol/m³\] at the end of a step of `m` sub-steps of
@@ -811,6 +1246,30 @@ fn energy_voltage(w: &Working<'_>, pp: &Particles, s: &EnsembleState) -> f64 {
     sum / pp.n as f64 - energy_potential(w.neg.p, x, w.spm.t_ref_k)
 }
 
+/// The two electrodes' bulk potentials `(U_n, U_p)` \[V\] the outlets' heat is booked at, the
+/// positive's the mean over its particles: at their stored-energy values, or at the cell's own
+/// temperature (`stored` false). [`equilibrium_voltage`] and [`energy_voltage`] by electrode.
+#[must_use]
+fn bulk_potentials(w: &Working<'_>, pp: &Particles, s: &EnsembleState, stored: bool) -> (f64, f64) {
+    let of = |e: &ElectrodeParams, y: f64| {
+        if stored {
+            energy_potential(e, y, w.spm.t_ref_k)
+        } else {
+            ocp_at(e, y, w.temp_k, w.spm.t_ref_k)
+        }
+    };
+    let mut sum = 0.0;
+    for k in 0..pp.n {
+        let y = mean_concentration(pp.profile(&s.c_pos, k)) / w.pos.p.c_max_mol_per_m3;
+        sum += match &w.pos.p.regular_solution {
+            None => of(w.pos.p, y),
+            Some(_) => positive_ocp(w.pos.p, w.temp_k, w.spm.t_ref_k, y),
+        };
+    }
+    let x = mean_concentration(&s.c_neg) / w.neg.p.c_max_mol_per_m3;
+    (of(w.neg.p, x), sum / pp.n as f64)
+}
+
 /// Heat \[W\] the particles make trading lithium among themselves: `Σ x_k·(U_k − Ū)`, each
 /// particle's share times how far its own bulk potential sits from the electrode's average.
 ///
@@ -890,31 +1349,79 @@ fn reversal_ocv(w: &Working<'_>, rev: &ReversalParams, d: f64) -> f64 {
     empty_voltage(w) - reversal_drop(w, rev, d)
 }
 
-/// The particles' terminal voltage \[V\] — before any reversal drop — read off the state as
-/// stored, no time passing: the current `i_p` divided among the positive particles at their
-/// stored surfaces, and the cell current `i` through the kinetics and the contact. The
-/// shares are written to `x`.
+/// The division a read where no time passes holds: the last step's reversal, deposition and
+/// oxidation, the particles the rest. [`spm`]'s `stored_division`.
+fn stored_division(s: &EnsembleState, i: f64) -> Division {
+    let i_p = i - s.i_reversal_last;
+    let metal = s.metal_mol > 0.0 || s.i_deposit_last != 0.0;
+    if !metal && s.i_oxidise_last == 0.0 {
+        return Division::plain(i_p, s.metal_mol);
+    }
+    Division {
+        i_p,
+        i_n: i_p - s.i_deposit_last,
+        i_pp: i_p - s.i_oxidise_last,
+        i_dep: s.i_deposit_last,
+        i_ox: s.i_oxidise_last,
+        metal,
+        metal_end_mol: s.metal_mol,
+    }
+}
+
+/// The negative's potential \[V\] under a division, its outer shell at `c_outer`: the kinetics
+/// carrying the cell's current, or past full [`spm::negative_potential`].
+fn negative(w: &Working<'_>, c_outer: f64, shells: usize, div: &Division, i: f64) -> f64 {
+    if div.outlets() {
+        return spm::negative_potential(w, c_outer, shells, div, i - div.i_p);
+    }
+    let j = w.j_neg(div.i_p);
+    spm::half(w, c_outer, shells, &w.neg, j, i / w.neg.g.area_m2)
+}
+
+/// The two electrodes' potentials `(positive, negative)` \[V\] read off the state as stored, no
+/// time passing: the positive particles' current divided among them at their stored surfaces,
+/// the cell current `i` through the kinetics. The shares are written to `x`.
 ///
-/// [`spm`]'s `voltage` for one particle.
+/// With several particles each is held at the current that puts its **stored** surface on its
+/// edge. A particle the last step stopped at its edge ended there, so that is the share the
+/// step gave it, and a read at the last current reads the step's own potential.
 fn read_now(
     w: &Working<'_>,
     pp: &Particles,
     s: &EnsembleState,
-    i_p: f64,
+    div: &Division,
     i: f64,
     x: &mut [f64],
-) -> (f64, bool) {
+) -> (f64, f64) {
     let ends = Ends::stored(pp, s);
-    let split = solve_split(w, pp, &ends.pos[..pp.n], i_p, i, &s.i_particles_last, x);
-    let n = spm::half(
-        w,
-        s.c_neg[s.c_neg.len() - 1],
-        pp.shells,
-        &w.neg,
-        w.j_neg(i_p),
-        i / w.neg.g.area_m2,
-    );
-    (split.phi - n - i * w.r_contact, split.converged)
+    let outers = &ends.pos[..pp.n];
+    // The particles' own current, and that plus what the reversal puts through their kinetics.
+    let (i_pp, kin) = if div.i_ox == 0.0 {
+        (div.i_p, i)
+    } else {
+        (div.i_pp, div.i_pp + (i - div.i_p))
+    };
+    let seed = &s.i_particles_last;
+    let phi = if pp.n == 1 {
+        solve_split(w, pp, outers, i_pp, kin, seed, x).phi
+    } else {
+        let edge = |k: usize| {
+            let dr = pp.radius_m[k] / pp.shells as f64;
+            let surf = SURFACE_EDGE * w.pos.p.c_max_mol_per_m3;
+            let at = (outers[k].t - surf) / (0.5 * dr / w.pos.d_s * pp.j(w, k, 1.0));
+            at.min(0.0)
+        };
+        split_within(w, pp, outers, edge, (i_pp, kin), seed, x, false).phi
+    };
+    let phi = if div.i_ox == 0.0 {
+        phi
+    } else {
+        spm::oxidation_potential(w, div.i_ox)
+    };
+    (
+        phi,
+        negative(w, s.c_neg[s.c_neg.len() - 1], pp.shells, div, i),
+    )
 }
 
 /// One surface's current interval `(lo, hi)` \[A\] over which `c_s = A − B·g·i` stays strictly
@@ -964,14 +1471,14 @@ fn neg_surface_affine(
 /// because a full particle refuses the current an even split would hand it. So the
 /// positive electrode's range is its bulk alone — the `Dfn`'s rule — and an out-of-range
 /// particle surface is flagged after the step ([`EventFlags::SURFACE_OUT_OF_RANGE`]).
+///
+/// `(a, b)` is the negative's [`neg_surface_affine`] for the step.
 fn surface_window(
     w: &Working<'_>,
     pp: &Particles,
-    s: &EnsembleState,
     ends: &Ends,
-    hm: (f64, usize),
+    (a, b): (f64, f64),
 ) -> Option<(f64, f64)> {
-    let (a, b) = neg_surface_affine(w, &s.c_neg, ends.neg, hm);
     let (n_lo, n_hi) = surface_interval(a, b, w.neg.p.c_max_mol_per_m3, w.j_neg(1.0));
     let (lo, hi) = if pp.n == 1 {
         let o = ends.pos[0];
@@ -1032,11 +1539,11 @@ fn discharge_edge(
     pp: &Particles,
     s: &EnsembleState,
     ends: &Ends,
-    hm: (f64, usize),
+    neg: (f64, f64),
     dt: f64,
 ) -> f64 {
     let bulk = bulk_window(w, pp, s, dt).1;
-    match surface_window(w, pp, s, ends, hm) {
+    match surface_window(w, pp, ends, neg) {
         Some((_, surf)) => surf.min(bulk),
         None => bulk,
     }
@@ -1047,7 +1554,12 @@ struct StepFrame {
     ends: Ends,
     h: f64,
     m: usize,
+    /// The negative surface's [`neg_surface_affine`].
+    neg: (f64, f64),
+    /// The most discharge the particles carry ([`discharge_edge`]).
     edge: f64,
+    /// The most charge the negative particle takes, over the whole step ([`spm::charge_edge`]).
+    edge_neg: f64,
 }
 
 impl StepFrame {
@@ -1055,8 +1567,44 @@ impl StepFrame {
         let m = substeps(pp.n, dt);
         let h = dt / m as f64;
         let ends = Ends::of(w, pp, s, h);
-        let edge = discharge_edge(w, pp, s, &ends, (h, m), dt);
-        Self { ends, h, m, edge }
+        let neg = neg_surface_affine(w, &s.c_neg, ends.neg, (h, m));
+        let edge = discharge_edge(w, pp, s, &ends, neg, dt);
+        let c_max = w.neg.p.c_max_mol_per_m3;
+        let edge_neg = spm::charge_edge(
+            neg,
+            mean_concentration(&s.c_neg),
+            ((1.0 - SURFACE_EDGE) * c_max, c_max),
+            w.j_neg(1.0),
+            w.neg.p.particle_radius_m,
+            dt,
+        );
+        Self {
+            ends,
+            h,
+            m,
+            neg,
+            edge,
+            edge_neg,
+        }
+    }
+
+    /// A step's division, but for the oxidation, which the positive's split decides: the
+    /// particles' share, and the negative's between its particle and the metal. With it the
+    /// deficit at the end.
+    fn divide(&self, w: &Working<'_>, s: &EnsembleState, i: f64, dt: f64) -> (Division, f64) {
+        let (i_p, d) = spm::split_from(w, s.soc_deficit, self.edge, i, dt);
+        let (i_n, i_dep, metal_end_mol) =
+            spm::divide_negative(w, s.metal_mol, self.edge_neg, i_p, dt);
+        let div = Division {
+            i_p,
+            i_n,
+            i_pp: i_p,
+            i_dep,
+            i_ox: 0.0,
+            metal: s.metal_mol > 0.0 || i_dep != 0.0,
+            metal_end_mol,
+        };
+        (div, d)
     }
 }
 
@@ -1071,19 +1619,20 @@ fn curve_end(
     i: f64,
     dt: f64,
 ) -> f64 {
-    let (i_p, d) = spm::split_from(w, s.soc_deficit, f.edge, i, dt);
+    let (mut div, d) = f.divide(w, s, i, dt);
+    let i_p = div.i_p;
     let mut x = [0.0_f64; MAX_PARTICLES];
-    let phi = if f.m == 1 {
-        solve_split(
+    let end = if f.m == 1 {
+        divide_positive(
             w,
             pp,
             &f.ends.pos[..pp.n],
-            i_p,
-            i,
+            &s.c_pos,
+            (i_p, i),
+            f.h,
             &s.i_particles_last,
             &mut x,
         )
-        .phi
     } else {
         let mut c = [0.0_f64; MAX_PARTICLES * MAX_SHELLS];
         let c = &mut c[..s.c_pos.len()];
@@ -1099,12 +1648,13 @@ fn curve_end(
             &mut x,
             false,
         )
-        .phi
+        .end
     };
-    let jn = w.j_neg(i_p);
-    let n_outer = neg_outer_end(w, &s.c_neg, f.ends.neg, jn, (f.h, f.m));
-    let n = spm::half(w, n_outer, pp.shells, &w.neg, jn, i / w.neg.g.area_m2);
-    phi - n - i * w.r_contact - reversal_drop(w, rev, d)
+    div.i_ox = end.i_ox;
+    div.i_pp = i_p - end.i_ox;
+    let n_outer = neg_outer_end(w, &s.c_neg, f.ends.neg, w.j_neg(div.i_n), (f.h, f.m));
+    let n = negative(w, n_outer, pp.shells, &div, i);
+    end.phi - n - i * w.r_contact - reversal_drop(w, rev, d)
 }
 
 /// The terminal voltage \[V\] read where no time passes, at cell current `i`: the current the
@@ -1118,7 +1668,8 @@ fn curve_now(
     i: f64,
 ) -> f64 {
     let mut x = [0.0_f64; MAX_PARTICLES];
-    read_now(w, pp, s, i - s.i_reversal_last, i, &mut x).0 - reversal_drop(w, rev, s.soc_deficit)
+    let (p, n) = read_now(w, pp, s, &stored_division(s, i), i, &mut x);
+    p - n - i * w.r_contact - reversal_drop(w, rev, s.soc_deficit)
 }
 
 /// Ground-truth state of charge, in \[0, 1\]: the negative particle's, exactly as
@@ -1130,7 +1681,14 @@ pub(crate) fn soc(s: &EnsembleState, spm: &SpmParams) -> f64 {
 
 fn raw_soc(s: &EnsembleState, spm: &SpmParams) -> f64 {
     let e = &spm.negative;
-    window_fraction_neg(mean_concentration(&s.c_neg) / e.c_max_mol_per_m3, e)
+    let x = mean_concentration(&s.c_neg) / e.c_max_mol_per_m3;
+    // Deposited metal is stored charge, as in [`crate::spm`]'s.
+    let x = if s.metal_mol > 0.0 {
+        x + s.metal_mol / (e.c_max_mol_per_m3 * Geometry::of(spm, e).volume_m3)
+    } else {
+        x
+    };
+    window_fraction_neg(x, e)
 }
 
 /// Total overpotential \[V\], discharge-positive, at [`EnsembleState::i_last`]: equilibrium
@@ -1142,13 +1700,11 @@ pub(crate) fn overpotential_v(
     eff_r0_factor: f64,
     eff_capacity_ah: f64,
 ) -> f64 {
-    let w = Working::new(spm, s.temp_k, eff_r0_factor, eff_capacity_ah);
-    let pp = Particles::of(&w, s);
+    let (w, pp) = resolve(s, spm, eff_r0_factor, eff_capacity_ah);
     let i = s.i_last;
     let mut x = [0.0_f64; MAX_PARTICLES];
-    equilibrium_voltage(&w, &pp, s)
-        - read_now(&w, &pp, s, i - s.i_reversal_last, i, &mut x).0
-        - i * w.r_contact
+    let (p, n) = read_now(&w, &pp, s, &stored_division(s, i), i, &mut x);
+    equilibrium_voltage(&w, &pp, s) - (p - n - i * w.r_contact) - i * w.r_contact
 }
 
 /// Bulk minus surface stoichiometry on each electrode, `(negative, positive)`, on the window
@@ -1161,11 +1717,21 @@ pub(crate) fn surface_gap(s: &EnsembleState, spm: &SpmParams, eff_capacity_ah: f
     let pp = Particles::of(&w, s);
     let n = &spm.negative;
     let p = &spm.positive;
-    let cs_n = spm::c_surface(&s.c_neg, n.particle_radius_m, w.neg.d_s, w.j_neg(s.i_last));
+    // Past full each surface sits along its own flux, without its electrode's outlet's share.
+    let own = |share: f64| {
+        if share == 0.0 {
+            s.i_last
+        } else {
+            s.i_last - share
+        }
+    };
+    let j_n = w.j_neg(own(s.i_deposit_last));
+    let cs_n = spm::c_surface(&s.c_neg, n.particle_radius_m, w.neg.d_s, j_n);
+    let i_pos = own(s.i_oxidise_last);
     let i_p: f64 = s.i_particles_last.iter().sum();
     let mut gap_p = 0.0;
     for k in 0..pp.n {
-        let kin = s.i_last * pp.weight[k] - (i_p * pp.weight[k] - s.i_particles_last[k]);
+        let kin = i_pos * pp.weight[k] - (i_p * pp.weight[k] - s.i_particles_last[k]);
         let c = pp.profile(&s.c_pos, k);
         let cs = spm::c_surface(c, pp.radius_m[k], w.pos.d_s, pp.j(&w, k, kin));
         gap_p += window_fraction_pos(mean_concentration(c) / p.c_max_mol_per_m3, p)
@@ -1250,8 +1816,7 @@ pub(crate) fn probe_at(
     dt: f64,
     hold: bool,
 ) -> (f64, (f64, f64)) {
-    let w = Working::new(spm, s.temp_k, eff_r0_factor, eff_capacity_ah);
-    let pp = Particles::of(&w, s);
+    let (w, pp) = resolve(s, spm, eff_r0_factor, eff_capacity_ah);
     let frame = (!(dt.is_nan() || dt <= 0.0)).then(|| StepFrame::of(&w, &pp, s, dt));
     let curve = |i: f64| match &frame {
         Some(f) => curve_end(&w, rev, &pp, s, f, i, dt),
@@ -1259,7 +1824,7 @@ pub(crate) fn probe_at(
     };
     let h = 1.0e-6 * eff_capacity_ah;
     let i = match &frame {
-        Some(f) if hold => match surface_window(&w, &pp, s, &f.ends, (f.h, f.m)) {
+        Some(f) if hold => match surface_window(&w, &pp, &f.ends, f.neg) {
             Some(range) => spm::held(i, range, h),
             None => i,
         },
@@ -1294,7 +1859,8 @@ pub(crate) fn step_current_window(
     let m = substeps(pp.n, dt);
     let h = dt / m as f64;
     let ends = Ends::of(&w, &pp, s, h);
-    let (s_lo, s_hi) = surface_window(&w, &pp, s, &ends, (h, m))?;
+    let neg = neg_surface_affine(&w, &s.c_neg, ends.neg, (h, m));
+    let (s_lo, s_hi) = surface_window(&w, &pp, &ends, neg)?;
     let (b_lo, b_hi) = bulk_window(&w, &pp, s, dt);
     let (lo, hi) = (s_lo.max(b_lo), s_hi.min(b_hi));
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
@@ -1328,8 +1894,9 @@ pub(crate) fn first_pass_tangent(
         let m = substeps(pp.n, dt);
         let h = dt / m as f64;
         let ends = Ends::of(&w, &pp, s, h);
+        let neg = neg_surface_affine(&w, &s.c_neg, ends.neg, (h, m));
         if let Some(range) =
-            surface_window(&w, &pp, s, &ends, (h, m)).filter(|&(lo, hi)| lo < 0.0 && 0.0 < hi)
+            surface_window(&w, &pp, &ends, neg).filter(|&(lo, hi)| lo < 0.0 && 0.0 < hi)
         {
             i = spm::held(i, range, 1.0e-6 * eff_capacity_ah);
         }
@@ -1347,12 +1914,18 @@ pub(crate) fn first_pass_tangent(
 /// is lost, but the particles' potentials disagree by more than the tolerance), and
 /// [`EventFlags::SURFACE_OUT_OF_RANGE`] for any particle's surface outside `[0, c_max]`.
 ///
-/// The last value is the terminal voltage \[V\] at the end of the step, read off the state
+/// Past full, as [`crate::spm::advance`]: `SOC_CLAMPED_HIGH` also on a step an outlet carried
+/// charge, `PLATING_RISK` on one that deposited, the outlets' heat in the watts, and as the
+/// last value what each outlet carried, `(deposited, oxidised)` \[A·s\].
+///
+/// The fifth value is the terminal voltage \[V\] at the end of the step, read off the state
 /// the step produced. The pack does not read it — it has its own node — and it is returned
 /// so a test can hold it against [`probe_at`]'s curve at the same current: they are the
 /// same arithmetic, so they are the same bits.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+// `spm::advance`'s tuple with the end voltage a test reads: naming it would put a struct
+// between two functions whose returns are read side by side.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn advance(
     s: &mut EnsembleState,
     spm: &SpmParams,
@@ -1362,16 +1935,44 @@ pub(crate) fn advance(
     eff_r0_factor: f64,
     eff_capacity_ah: f64,
     v_node: f64,
-) -> (EventFlags, f64, f64, (f64, f64), f64, f64) {
+) -> (EventFlags, f64, f64, (f64, f64), f64, f64, (f64, f64)) {
     let moves = !dt.is_nan() && dt > 0.0;
-    let wk = Working::new(spm, s.temp_k, eff_r0_factor, eff_capacity_ah);
-    let pp = Particles::of(&wk, s);
+    let (wk, pp) = resolve(s, spm, eff_r0_factor, eff_capacity_ah);
     let frame = moves.then(|| StepFrame::of(&wk, &pp, s, dt));
-    let (i_p, d_end) = match &frame {
-        Some(f) => spm::split_from(&wk, s.soc_deficit, f.edge, i, dt),
-        None => (i, s.soc_deficit),
+    let (mut div, d_end) = match &frame {
+        Some(f) => f.divide(&wk, s, i, dt),
+        None => (stored_division(s, i), s.soc_deficit),
     };
+    let i_p = div.i_p;
     let d_start = s.soc_deficit;
+    // The positive's step first, on a copy: which outlet carries what is an answer of the
+    // march, and the start-of-step reads below are taken under the step's own division.
+    let mut c_pos = [0.0_f64; MAX_PARTICLES * MAX_SHELLS];
+    let c_pos = &mut c_pos[..s.c_pos.len()];
+    let mut x = [0.0_f64; MAX_PARTICLES];
+    let march = frame.as_ref().map(|f| {
+        c_pos.copy_from_slice(&s.c_pos);
+        march_positive(
+            &wk,
+            &pp,
+            c_pos,
+            &f.ends.pos,
+            (i_p, i),
+            (f.h, f.m),
+            &s.i_particles_last,
+            &mut x,
+            true,
+        )
+    });
+    if let Some(m) = &march {
+        div.i_ox = m.end.i_ox;
+        div.i_pp = i_p - m.end.i_ox;
+    }
+    // Whether the electrolyte oxidised over a step of several sub-steps, whose heat the march
+    // summed: its two ends do not say what its middle made (see the note on `march_positive`).
+    let summed = march.is_some_and(|m| m.oxidised_as != 0.0)
+        && frame.as_ref().is_some_and(|f| f.m > 1)
+        && i == i_p;
     // The bulk path the reversible mean integrates along, on a chemistry with an entropy
     // coefficient (Phase 11), exactly as `spm::advance` reads it — the positive per particle,
     // so that one particle is that model's arithmetic bit for bit.
@@ -1388,40 +1989,37 @@ pub(crate) fn advance(
     } else {
         (0.0, 0.0)
     };
-    let mut x_start = [0.0_f64; MAX_PARTICLES];
-    let start = if moves {
-        let u = energy_voltage(&wk, &pp, s);
-        let v = read_now(&wk, &pp, s, i_p, i, &mut x_start).0 - reversal_drop(&wk, rev, d_start);
-        (
-            u,
-            v,
-            exchange_w(&wk, &pp, s, &x_start) + reversible_w(&wk, &pp, s, &x_start),
-        )
-    } else {
-        (0.0, 0.0, 0.0)
+    let carried = moves && (div.i_dep != 0.0 || march.is_some_and(|m| m.oxidised_as != 0.0));
+    // The outlets' share of the heat at the bulk potentials, `−i_ox·U_p + i_dep·U_n`: see
+    // `spm::advance`.
+    let outlet_w = |(un, up): (f64, f64)| {
+        let mut q = 0.0;
+        if div.i_ox != 0.0 {
+            q -= div.i_ox * up;
+        }
+        if div.i_dep != 0.0 {
+            q += div.i_dep * un;
+        }
+        q
     };
-    let mut x = [0.0_f64; MAX_PARTICLES];
-    let mut phi_end = 0.0;
-    let mut split_ok = true;
+    let mut x_start = [0.0_f64; MAX_PARTICLES];
+    let (mut u_start, mut v_start, mut ex_start) = (0.0, 0.0, 0.0);
+    // The negative's heat at the start, `i·ψ_n − i_n·U_n`: read only by a summed step.
+    let mut neg_start = 0.0;
+    let mut out_start = 0.0;
+    if moves {
+        u_start = energy_voltage(&wk, &pp, s);
+        let (p, n) = read_now(&wk, &pp, s, &div, i, &mut x_start);
+        v_start = p - n - i * wk.r_contact - reversal_drop(&wk, rev, d_start);
+        ex_start = exchange_w(&wk, &pp, s, &x_start) + reversible_w(&wk, &pp, s, &x_start);
+        if carried {
+            out_start = outlet_w(bulk_potentials(&wk, &pp, s, !entropic));
+            neg_start = i * n - div.i_n * bulk_potentials(&wk, &pp, s, true).0;
+        }
+    }
     if let Some(f) = &frame {
-        // A stack copy: `march_positive` diffuses `c_pos` in place while it reads the seeds,
-        // and `Pack::step` allocates nothing.
-        let mut seed = [0.0_f64; MAX_PARTICLES];
-        seed[..pp.n].copy_from_slice(&s.i_particles_last);
-        let split = march_positive(
-            &wk,
-            &pp,
-            &mut s.c_pos,
-            &f.ends.pos,
-            (i_p, i),
-            (f.h, f.m),
-            &seed,
-            &mut x,
-            true,
-        );
-        phi_end = split.phi;
-        split_ok = split.converged;
-        let jn = wk.j_neg(i_p);
+        s.c_pos.copy_from_slice(c_pos);
+        let jn = wk.j_neg(div.i_n);
         for _ in 0..f.m {
             diffuse(
                 &mut s.c_neg,
@@ -1435,38 +2033,49 @@ pub(crate) fn advance(
     if dt > 0.0 {
         s.i_last = i;
         s.i_reversal_last = i - i_p;
+        s.i_deposit_last = div.i_dep;
+        s.i_oxidise_last = div.i_ox;
         s.i_particles_last.copy_from_slice(&x[..pp.n]);
     }
     if moves {
         s.soc_deficit = d_end;
+        s.metal_mol = div.metal_end_mol;
+    }
+    let mut outlet_as = (0.0, 0.0);
+    if let (Some(m), Some(f)) = (&march, &frame) {
+        outlet_as = (div.i_dep * dt, m.oxidised_as);
+        if m.oxidised_as != 0.0 {
+            s.oxidised_mol -= if f.m == 1 {
+                // `spm::advance`'s order of the same product, for one particle's sake.
+                div.i_ox * wk.kappa * dt / FARADAY_C_PER_MOL
+            } else {
+                m.oxidised_as * wk.kappa / FARADAY_C_PER_MOL
+            };
+        }
     }
     let raw = raw_soc(s, spm);
     let mut flags = EventFlags::empty();
-    if raw > 1.0 {
+    let oxidised = if moves { outlet_as.1 } else { div.i_ox };
+    if raw > 1.0 || div.i_dep < 0.0 || oxidised < 0.0 {
         flags |= EventFlags::SOC_CLAMPED_HIGH;
     } else if raw < 0.0 || s.soc_deficit > 0.0 {
         flags |= EventFlags::SOC_CLAMPED_LOW;
     }
-    if !moves {
-        return (flags, 0.0, 0.0, (0.0, 0.0), f64::NAN, 0.0);
+    if div.i_dep < 0.0 {
+        flags |= EventFlags::PLATING_RISK;
     }
-    if !split_ok {
+    let Some(march) = march else {
+        return (flags, 0.0, 0.0, (0.0, 0.0), f64::NAN, 0.0, outlet_as);
+    };
+    if !march.end.converged {
         flags |= EventFlags::SOLVE_UNCONVERGED;
     }
-    if !surfaces_in_range(&wk, &pp, s, i_p, &x) {
+    if !surfaces_in_range(&wk, &pp, s, div.i_n, &x) {
         flags |= EventFlags::SURFACE_OUT_OF_RANGE;
     }
-    let (u_start, v_start, ex_start) = start;
     let u_end = energy_voltage(&wk, &pp, s);
-    let n_half = spm::half(
-        &wk,
-        s.c_neg[s.c_neg.len() - 1],
-        pp.shells,
-        &wk.neg,
-        wk.j_neg(i_p),
-        i / wk.neg.g.area_m2,
-    );
-    let v_end = phi_end - n_half - i * wk.r_contact - reversal_drop(&wk, rev, s.soc_deficit);
+    let n_half = negative(&wk, s.c_neg[s.c_neg.len() - 1], pp.shells, &div, i);
+    let v_end = march.end.phi - n_half - i * wk.r_contact - reversal_drop(&wk, rev, s.soc_deficit);
     let i_d = i - i_p;
     let rev_at = |u: f64, d: f64| {
         if i_d == 0.0 {
@@ -1479,15 +2088,40 @@ pub(crate) fn advance(
         let (rev_start, rev_end) = (rev_at(u_start, d_start), rev_at(u_end, s.soc_deficit));
         (rev_end, 0.5 * (rev_start + rev_end))
     };
+    let mut out_mean = 0.0;
+    if carried {
+        w_end += outlet_w(bulk_potentials(&wk, &pp, s, true));
+        out_mean = 0.5 * (out_start + outlet_w(bulk_potentials(&wk, &pp, s, !entropic)));
+        w_mean += out_mean;
+    }
     // Exactly `0.0` from both for one particle on a table potential, and added only where
     // either can be non-zero, so that cell's heat is the single-particle model's bit for bit.
-    if pp.n > 1 || wk.pos.p.regular_solution.is_some() {
+    let trades = pp.n > 1 || wk.pos.p.regular_solution.is_some();
+    let mut ex_mean = 0.0;
+    if trades {
         let ex_end = exchange_w(&wk, &pp, s, &x) + reversible_w(&wk, &pp, s, &x);
+        ex_mean = 0.5 * (ex_start + ex_end);
         w_end += ex_end;
-        w_mean += 0.5 * (ex_start + ex_end);
+        w_mean += ex_mean;
     }
     let estimate = u_start - v_node;
     let at_end = u_end - v_end;
+    if summed {
+        // The whole mean in watts, and the estimate taken back out: the positive's heat summed
+        // over the sub-steps, the negative's — whose current is constant over the step — as the
+        // trapezoid of its ends, and the contact's.
+        let neg_end = i * n_half - div.i_n * bulk_potentials(&wk, &pp, s, true).0;
+        let mean = march.heat_j / dt + 0.5 * (neg_start + neg_end) + i * i * wk.r_contact;
+        return (
+            flags,
+            at_end - estimate,
+            -estimate,
+            (w_end, mean),
+            v_end,
+            0.0,
+            outlet_as,
+        );
+    }
     if !entropic {
         return (
             flags,
@@ -1496,15 +2130,18 @@ pub(crate) fn advance(
             (w_end, w_mean),
             v_end,
             0.0,
+            outlet_as,
         );
     }
     // As `spm::advance`: the irreversible mean on the trapezoid of `U(T) − V`, the reversible
     // mean exactly from the bulk path. The instant keeps the stored-energy form.
     let u_end_t = equilibrium_voltage(&wk, &pp, s);
     let mut w_mean = 0.5 * (rev_at(u_start_t, d_start) + rev_at(u_end_t, s.soc_deficit));
-    if pp.n > 1 || wk.pos.p.regular_solution.is_some() {
-        let ex_end = exchange_w(&wk, &pp, s, &x) + reversible_w(&wk, &pp, s, &x);
-        w_mean += 0.5 * (ex_start + ex_end);
+    if carried {
+        w_mean += out_mean;
+    }
+    if trades {
+        w_mean += ex_mean;
     }
     let mut c_pos = 0.0;
     for (k, &y0) in y_start.iter().enumerate().take(pp.n) {
@@ -1512,25 +2149,33 @@ pub(crate) fn advance(
         c_pos += spm::entropic_mean(wk.pos.p, y0, y1);
     }
     let x_neg_end = mean_concentration(&s.c_neg) / spm.negative.c_max_mol_per_m3;
-    let c = c_pos / pp.n as f64 - spm::entropic_mean(wk.neg.p, x_neg_start, x_neg_end);
+    let (c_p, c_n) = (
+        c_pos / pp.n as f64,
+        spm::entropic_mean(wk.neg.p, x_neg_start, x_neg_end),
+    );
     (
         flags,
         at_end - estimate,
         0.5 * ((u_start_t - v_start) + (u_end_t - v_end)) - estimate,
         (w_end, w_mean),
         v_end,
-        -s.temp_k * i_p * c,
+        if div.i_n == div.i_pp {
+            -s.temp_k * div.i_n * (c_p - c_n)
+        } else {
+            -s.temp_k * (div.i_pp * c_p - div.i_n * c_n)
+        },
+        outlet_as,
     )
 }
 
 /// Whether every surface lies inside `[0, c_max]` along the flux its share carried: the
-/// negative particle's along `i_p`, each positive particle's along its own share `x_k`.
+/// negative particle's along its own `i_n`, each positive particle's along its own share `x_k`.
 /// [`crate::spm`]'s `surfaces_in_range`, per particle.
 fn surfaces_in_range(
     w: &Working<'_>,
     pp: &Particles,
     s: &EnsembleState,
-    i_p: f64,
+    i_n: f64,
     x: &[f64],
 ) -> bool {
     let in_band = |c: &[f64], r: f64, d_s: f64, c_max: f64, j: f64| {
@@ -1542,7 +2187,7 @@ fn surfaces_in_range(
         w.neg.p.particle_radius_m,
         w.neg.d_s,
         w.neg.p.c_max_mol_per_m3,
-        w.j_neg(i_p),
+        w.j_neg(i_n),
     ) {
         return false;
     }
@@ -1667,7 +2312,7 @@ mod tests {
             for i in [-2.0 * CAP_AH, 0.0, 0.3 * CAP_AH, 2.0 * CAP_AH] {
                 let probed = probe_at(&s0, &spm, &rev(), 1.0, CAP_AH, i, dt, false).0;
                 let mut s = s0.clone();
-                let (flags, _, _, _, v_end, _) =
+                let (flags, _, _, _, v_end, _, _) =
                     advance(&mut s, &spm, &rev(), i, dt, 1.0, CAP_AH, probed);
                 assert!(!flags.contains(EventFlags::SOLVE_UNCONVERGED));
                 assert_eq!(
@@ -1677,6 +2322,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The same past full, where the electrolyte and the metal carry charge, at one sub-step and
+    /// at many — charged on, at rest, and discharged — and a read where no time passes at the
+    /// step's own current reads the step's own voltage, with every particle held at its edge.
+    #[test]
+    fn the_probe_and_the_step_agree_bit_for_bit_past_full() {
+        let spm = lfp();
+        let mut s0 = EnsembleState::new(&spm, 20, 20, 0.98, 298.15);
+        for (k, r) in s0.radii_m.iter_mut().enumerate() {
+            *r = 5e-8 * (0.7 + 0.03 * k as f64);
+        }
+        for _ in 0..1000 {
+            let _ = advance(&mut s0, &spm, &rev(), -CAP_AH, 1.0, 1.0, CAP_AH, 0.0);
+        }
+        assert!(s0.metal_mol > 0.0 && s0.i_oxidise_last < 0.0);
+        for dt in [1.0, 5.0, 37.5, 300.0] {
+            for i in [-2.0 * CAP_AH, -0.1 * CAP_AH, 0.0, CAP_AH] {
+                let probed = probe_at(&s0, &spm, &rev(), 1.0, CAP_AH, i, dt, false).0;
+                let mut s = s0.clone();
+                let out = advance(&mut s, &spm, &rev(), i, dt, 1.0, CAP_AH, probed);
+                assert!(!out.0.contains(EventFlags::SOLVE_UNCONVERGED));
+                assert_eq!(probed.to_bits(), out.4.to_bits(), "dt {dt}, i {i}");
+                let read = probe_at(&s, &spm, &rev(), 1.0, CAP_AH, i, 0.0, false).0;
+                assert!(
+                    (read - probed).abs() < 1e-6,
+                    "dt {dt}, i {i}: stepped to {probed}, reads {read}"
+                );
+            }
+        }
+    }
+
+    /// A particle at its edge hands its surplus to its neighbours before the electrolyte gets
+    /// any: raising the charge at one instant, some particles are held while others still carry
+    /// more and nothing oxidises, and the oxidation starts only with every particle held. The
+    /// window between is narrow — a share settles on its edge, its diffusion limit, while the
+    /// surface is still emptying — so a trajectory steps over it and a sweep of current finds it.
+    #[test]
+    fn a_held_particle_hands_on_before_the_electrolyte_oxidises() {
+        let spm = lfp();
+        let mut s = EnsembleState::new(&spm, 20, 20, 0.98, 298.15);
+        for (k, r) in s.radii_m.iter_mut().enumerate() {
+            *r = 5e-8 * (0.7 + 0.03 * k as f64);
+        }
+        let (w, pp) = resolve(&s, &spm, 1.0, CAP_AH);
+        let ends = Ends::of(&w, &pp, &s, 1.0);
+        let at = |i: f64| {
+            let mut x = [0.0_f64; MAX_PARTICLES];
+            let seed = &s.i_particles_last;
+            let p = divide_positive(&w, &pp, &ends.pos, &s.c_pos, (i, i), 1.0, seed, &mut x);
+            assert!(p.converged, "i {i}");
+            let sum: f64 = x[..pp.n].iter().sum();
+            let off = (sum + p.i_ox - i).abs();
+            assert!(off <= 1e-9 * i.abs(), "i {i}: sums to {sum}");
+            let held = (0..pp.n)
+                .filter(|&k| {
+                    let j = pp.j(&w, k, x[k]);
+                    let dr = pp.radius_m[k] / 20.0;
+                    let c = ends.pos[k].at(j) - 0.5 * dr * j / w.pos.d_s;
+                    c <= 1.000_001 * SURFACE_EDGE * w.pos.p.c_max_mol_per_m3
+                })
+                .count();
+            (held, p.i_ox)
+        };
+        // The charge at which the electrolyte first takes some.
+        let (mut lo, mut hi) = (-0.01 * CAP_AH, -1.0e4 * CAP_AH);
+        assert_eq!(at(lo), (0, 0.0));
+        assert!(at(hi).1 < 0.0);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if at(mid).1 < 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        assert_eq!(at(hi).0, 20, "oxidised with room left");
+        let counts: Vec<usize> = (1..400)
+            .map(|n| at(lo * (1.0 - 1.0e-7 * n as f64)).0)
+            .collect();
+        println!("held as the charge falls from the onset's: {counts:?}");
+        assert!(
+            counts.iter().any(|&n| 0 < n && n < 20),
+            "never some and not all: {counts:?}"
+        );
     }
 
     /// Every particle sits at the shared potential to well under what the pack's difference

@@ -628,10 +628,19 @@ use crate::{Demand, Env, Telemetry};
 /// health's two multipliers as the new fields — a fresh cell comes back holding a mole of
 /// metal, quietly — measured by
 /// `snapshot_version.rs::a_v30_shaped_spm_state_reads_the_cells_factors_as_metal`; the pair test
-/// is `the_version_field_is_what_rejects_a_v30_snapshot`. Neither API version moves: no
+/// was `the_version_field_is_what_rejects_a_v30_snapshot`. Neither API version moves: no
 /// telemetry field is added, though `i_rejected_a` is now non-zero on an `Spm` pack whose
 /// electrolyte oxidises, as it always was on an equivalent circuit refusing charge.
-pub const SNAPSHOT_VERSION: u32 = 31;
+///
+/// v32 (the many-particle cell past full, Phase 13 slice B,
+/// `docs/plans/phase-13-slice-b-ensemble.md`): [`crate::EnsembleState`] gains the same four
+/// fields, `metal_mol`, `oxidised_mol`, `i_deposit_last` and `i_oxidise_last`, appended after
+/// `i_reversal_last`. Only an `SpmEnsemble` pack moves a byte, and a v31 one reads the cell's
+/// factors and health as the new fields, as v31 itself did to the `Spm` — measured by
+/// `snapshot_version.rs::a_v31_shaped_ensemble_state_reads_the_cells_factors_as_metal`; the pair
+/// test is `the_version_field_is_what_rejects_a_v31_snapshot`. Neither API version moves:
+/// `i_rejected_a` is now non-zero on such a pack too while its electrolyte oxidises.
+pub const SNAPSHOT_VERSION: u32 = 32;
 
 /// Convergence tolerance \[V\] for the pack's nonlinear current solve.
 ///

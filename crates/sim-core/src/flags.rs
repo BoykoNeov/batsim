@@ -29,7 +29,7 @@ bitflags! {
         /// count, and [`crate::Telemetry::i_rejected_a`] says how much. For a
         /// `Dfn` cell nothing is discarded — the particle keeps the lithium it was pushed
         /// and the flag reports only that the *SOC readout* has run past its window, so
-        /// `i_rejected_a` stays zero. On an `Spm` cell it means that too, and since Phase 13
+        /// `i_rejected_a` stays zero. On an `Spm` or a many-particle cell it means that too, and since Phase 13
         /// it also rises on any step an **outlet** carried charge — lithium deposited as metal
         /// on a full negative, or the electrolyte oxidised at the positive, which can run by
         /// potential before the readout leaves its window — with `i_rejected_a` carrying the

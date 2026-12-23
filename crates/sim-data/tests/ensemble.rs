@@ -251,12 +251,9 @@ fn one_particle_is_the_single_particle_model_bit_for_bit() {
             // runaway, which tests the thermal integrator rather than the two models.
             ThermalConfig::Isothermal,
             vec![
-                // 60 steps, not 200: the readout passes full at step 37 and both models flag
-                // it there, but from step 69 the single-particle model's particles stop at
-                // their edges and its outlets carry the rest (Phase 13 slice A), which the
-                // many-particle cell gains only in slice B. Measured 2026-11-15: no outlet
-                // carries charge anywhere in this program at 60, at either shell count.
-                (Demand::Current(-10.0), 10.0, 60),
+                // Past the readout's full at step 37 and past the particles' edges at 69: the
+                // metal and the electrolyte carry the rest on both models (Phase 13).
+                (Demand::Current(-10.0), 10.0, 200),
                 (Demand::Voltage(4.2), 30.0, 30),
                 (Demand::Rest, 3600.0, 3),
             ],
@@ -522,7 +519,8 @@ fn the_particles_conserve_lithium() {
 /// The case that broke the first split: a hard charge into a nearly charged cell over a
 /// minute, where the tangent passes ran to millions of amperes per particle in opposite
 /// directions. The bracketed search takes over; the step converges and every particle stays
-/// where a charge past full can put it, flagged as the single-particle model flags it.
+/// where a charge past full can put it: at empty and not below (Phase 13 slice B; before it
+/// the bound here was −0.1).
 #[test]
 fn a_hard_charge_into_a_full_electrode_keeps_its_particles_bounded() {
     for (soc, c_rate) in [(0.95, -3.0), (0.97, -2.5), (0.99, -2.0)] {
@@ -534,7 +532,7 @@ fn a_hard_charge_into_a_full_electrode_keeps_its_particles_bounded() {
         );
         for y in particle_stoich(&p) {
             assert!(
-                (-0.1..0.1).contains(&y),
+                (0.0..0.1).contains(&y),
                 "soc {soc}, {c_rate} C: a particle reached stoichiometry {y}"
             );
         }

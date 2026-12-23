@@ -303,45 +303,45 @@ fn retagged(bytes: &[u8], version: u32) -> Snapshot {
     snapshot
 }
 
-/// A v30-tagged snapshot is rejected by the version check, and the **same bytes**
-/// tagged v31 restore.
+/// A v31-tagged snapshot is rejected by the version check, and the **same bytes**
+/// tagged v32 restore.
 ///
 /// The pair is the test. Alone, the rejection is indistinguishable from
 /// deserialization failing; alone, the acceptance says only that the fixture is
 /// well-formed. Together they say the version field, and only the version field,
 /// decided.
 ///
-/// **At this bump the retag is the real case**: v31 appends a required `[spm.overcharge]` to
-/// `[spm]` and four `f64`s to the single-particle state (Phase 13 slice A,
-/// `docs/plans/phase-13-past-full.md`), and this fixture is an equivalent-circuit pack on a
-/// chemistry with no `[spm]`, so its bytes are a v30 build's exactly. The stale blob v31 does
-/// move is measured at its field by [`a_v30_shaped_spm_state_reads_the_cells_factors_as_metal`].
-/// (At v29 and v30 the same held; at v28 this pair was a stand-in: every chemistry's `[r0]`
-/// table moved, see [`a_v27_shaped_chemistry_fails_at_its_r0_table`].)
+/// **At this bump the retag is the real case**: v32 appends four `f64`s to the many-particle
+/// state (Phase 13 slice B, `docs/plans/phase-13-slice-b-ensemble.md`), and this fixture is an
+/// equivalent-circuit pack, so its bytes are a v31 build's exactly. The stale blob v32 does move
+/// is measured at its field by
+/// [`a_v31_shaped_ensemble_state_reads_the_cells_factors_as_metal`]. (At v29 to v31 the same
+/// held; at v28 this pair was a stand-in: every chemistry's `[r0]` table moved, see
+/// [`a_v27_shaped_chemistry_fails_at_its_r0_table`].)
 #[test]
-fn the_version_field_is_what_rejects_a_v30_snapshot() {
+fn the_version_field_is_what_rejects_a_v31_snapshot() {
     assert_eq!(
-        SNAPSHOT_VERSION, 31,
-        "this test is written against the v30 -> v31 bump specifically. A later bump \
+        SNAPSHOT_VERSION, 32,
+        "this test is written against the v31 -> v32 bump specifically. A later bump \
          needs its own pair rather than this one renumbered: what a stale blob does under \
          the new layout is a fact about that layout change, and the answer has flipped \
          across this file's history — v15 'it does not parse at all', v16 'it parses, \
          wrongly and silently', v17 and v18 back to 'it does not parse at all', v19 to \
          v27 'for this fixture it parses fine and the version field is all there is' with \
          a model-specific sibling for each, v28 'it does not parse at all, at the r0 \
-         table, for every chemistry', and v29 to v31 back to 'the version field is all \
+         table, for every chemistry', and v29 to v32 back to 'the version field is all \
          there is' for this fixture. A renumbered assertion cannot inherit any of them."
     );
     let bytes = snapshot_bytes();
 
-    let stale = retagged(&bytes, 30);
+    let stale = retagged(&bytes, 31);
     assert_eq!(
         Pack::restore(&stale),
         Err(RestoreError::VersionMismatch {
-            found: 30,
+            found: 31,
             expected: SNAPSHOT_VERSION,
         }),
-        "a v30-tagged snapshot must be refused"
+        "a v31-tagged snapshot must be refused"
     );
 
     let current = retagged(&bytes, SNAPSHOT_VERSION);
@@ -1453,4 +1453,47 @@ fn a_v30_shaped_spm_state_reads_the_cells_factors_as_metal() {
     let bytes = bincode::serialize(&v31).expect("a v31 state serializes");
     let back: sim_core::SpmState = bincode::deserialize(&bytes).expect("that is a v31 state");
     assert_eq!(back, v31);
+}
+
+/// A v31 many-particle state at v32 does what
+/// [`a_v30_shaped_spm_state_reads_the_cells_factors_as_metal`] measures on the single-particle
+/// one a version earlier: the cell's next four numbers — its two factors and its health's two
+/// multipliers, all `1.0` on a fresh cell — become its metal, its oxidised counter and its two
+/// outlet shares, quietly.
+#[test]
+fn a_v31_shaped_ensemble_state_reads_the_cells_factors_as_metal() {
+    let v32 = sim_core::EnsembleState {
+        c_neg: vec![10_000.0; 3],
+        c_pos: vec![20_000.0; 6],
+        radii_m: vec![5.0e-8; 2],
+        i_particles_last: vec![1.25; 2],
+        temp_k: 298.15,
+        i_last: 2.5,
+        soc_deficit: 0.0,
+        i_reversal_last: 0.0,
+        metal_mol: 0.0,
+        oxidised_mol: 0.0,
+        i_deposit_last: 0.0,
+        i_oxidise_last: 0.0,
+    };
+    let bytes = bincode::serialize(&v32).expect("a state serializes");
+    let mut v31_then_cell = bytes[..bytes.len() - 4 * 8].to_vec();
+    v31_then_cell.extend(bincode::serialize(&(1.0_f64, 1.0_f64, 1.0_f64, 1.0_f64)).unwrap());
+    let read: sim_core::EnsembleState = bincode::deserialize(&v31_then_cell).expect(
+        "a v31 state parses quietly at v32 by the note above; if it no longer does, correct the \
+         note rather than this test",
+    );
+    assert_eq!(read.c_pos, v32.c_pos);
+    assert_eq!(
+        (
+            read.metal_mol,
+            read.oxidised_mol,
+            read.i_deposit_last,
+            read.i_oxidise_last
+        ),
+        (1.0, 1.0, 1.0, 1.0)
+    );
+    // The positive control: a v32 state round-trips to itself.
+    let back: sim_core::EnsembleState = bincode::deserialize(&bytes).expect("a v32 state");
+    assert_eq!(back, v32);
 }

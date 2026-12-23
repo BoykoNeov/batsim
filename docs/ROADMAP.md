@@ -344,8 +344,9 @@ where the rest-OCV gate refused to correct.
   engine reached −1.26 of a stoichiometry), a rested over-drained cell reads its floor
   (0.00 V, was 1.10), and the energy ledger closes linearly in `dt` (the old engine's was
   ~16 kJ out at any step length).
-* **A `Dfn` and a many-particle cell have no physics past FULL within a step — the `Spm` has, since
-  Phase 13 slice A (2026-10-20, v31, `phase-13-past-full.md`): its particles stop at their edges and
+* **A `Dfn` has no physics past FULL within a step — the `Spm` has, since Phase 13 slice A
+  (2026-10-20, v31, `phase-13-past-full.md`), and the many-particle cell since slice B (2026-12-23,
+  v32, `phase-13-slice-b-ensemble.md`): their particles stop at their edges and
   the rest deposits as metal or oxidises the electrolyte; what follows is the history.** Once a step would drive a particle's
   surface past `c_max`, the clamp holds it at the edge and `V(i)` goes flat.
   `spm::current_window` states that range in closed form, and since 2026-09-30
@@ -800,8 +801,10 @@ deposition or to electrolyte oxidation (exactly zero below its onset, so no gold
 
 *Progress.* Slice A (the `Spm`, v31) built 2026-10-20, scored 2026-11-15 in the plan's addendum:
 seven of eight predictions met, the first after the owner kept the early past-full warning; the
-eighth, cost, missed (+7–10 % on an `Spm` step inside the window), a trim left for a follow-up.
-Slice B (the many-particle cell) next.
+eighth, cost, missed (+7–10 % on an `Spm` step inside the window), trimmed to +2 % on 2026-12-23.
+Slice B (the many-particle cell, v32) built and scored 2026-12-23 (`phase-13-slice-b-ensemble.md`):
+nine of eleven met; an exposed LFP cell sheds a 1C or 3C overcharge's heat and ignites at 5C. Slice C
+(the `Dfn`) next.
 
 *Exit (provisional).* On each porous model, a BMS-off constant-current overcharge keeps every
 particle concentration inside `[0, c_max]`, refuses what they cannot take, closes the lithium and

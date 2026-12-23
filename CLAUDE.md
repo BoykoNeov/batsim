@@ -189,7 +189,7 @@ and double as the scenario file format.
   past full, which `SURFACE_OUT_OF_RANGE` flags without changing a value (ROADMAP H8) — as
   it does on the `Dfn` and the many-particle cell charged on past full. See
   `docs/plans/porous-reversal.md` and `docs/plans/dfn-electrolyte-limit.md`.
-- **Past full** (Phase 13 slice A, the `Spm` only so far): each particle carries no more charge
+- **Past full** (Phase 13, the `Spm` and the many-particle cell so far): each particle carries no more charge
   than takes it to its own edge — the negative's surface or bulk to `c_max`, the positive's to
   empty — and the rest goes to an outlet named in `[spm.overcharge]`: lithium deposited as metal
   at the full negative (Phase 12's law, counted from the lower of 0 V and the full graphite's
@@ -199,9 +199,12 @@ and double as the scenario file format.
   oxidation's charge is reported in `i_rejected_a`, and its cation is counted as lithium
   arriving at the negative, so the lithium book closes as negative + positive + metal −
   oxidised. The oxidation runs at open circuit too: a positive resting above its onset after a
-  gross overcharge discharges itself through it, slowly. `SOC_CLAMPED_HIGH` on the `Spm` still
+  gross overcharge discharges itself through it, slowly. `SOC_CLAMPED_HIGH` on these models still
   rises when the readout passes its window (owner, 2026-11-15) and also on any step an outlet
-  carried charge. See `docs/plans/phase-13-past-full.md`.
+  carried charge. On the many-particle cell each positive particle has its own edge, re-divided every
+  sub-step: a held particle's surplus goes to its neighbours, and to the electrolyte only past its
+  onset or with every particle held. An exposed LFP cell sheds a 1C or 3C overcharge's heat; 5C
+  ignites. See `docs/plans/phase-13-past-full.md` and `docs/plans/phase-13-slice-b-ensemble.md`.
 - **Charge acceptance** (optional, `[charge_acceptance]`): above `soc_onset` the cell stores
   a linearly falling share `η = (1 − soc)/(1 − soc_onset)` of a charging current and turns
   the rest into heat — oxygen evolution on a nickel electrode. Integrated in closed form
@@ -485,7 +488,7 @@ soc_onset = 0.985            # above this the accepted share falls linearly to 0
 #   [spm.overcharge]  REQUIRED with [spm] (Phase 13): the electrolyte's oxidation onset, exchange
 #                 current and transfer coefficient, and the deposition law's rate constant and
 #                 transfer coefficient — what a porous cell does with charge past its particles'
-#                 edges. Read by the Spm since slice A; every key required, unknown keys refused
+#                 edges. Read by the Spm and the many-particle cell; every key required, unknown keys refused
 #   [dfn.plating] lithium plating as a reaction (Phase 12): rate constant, transfer coefficient,
 #                 dead share, dendrite hazard per dead A.h. Read ONLY by a Dfn pack whose
 #                 AgingConfig::plating is Reaction;
@@ -664,7 +667,9 @@ the previous one's tests pass.
   `docs/plans/phase-13-past-full.md`; owner questions answered. Slice A (the `Spm`, v31) built
   2026-10-20 and scored 2026-11-15 in the plan's addendum: seven of its eight predictions met (the
   first after the owner kept the early past-full warning), the cost missed (+7–10 % on an `Spm` step
-  inside the window, left for a follow-up); slice B (the many-particle cell) next.
+  inside the window, trimmed to +2 % on 2026-12-23). Slice B (the many-particle cell, v32) built and
+  scored 2026-12-23 (`docs/plans/phase-13-slice-b-ensemble.md`): nine of eleven met, runaway only at
+  5C on an exposed LFP cell; slice C (the `Dfn`) next.
 - **Phases 14 and later** are proposed, not scheduled, in `docs/ROADMAP.md`, which also
   lists every hurdle the plan documents record as open, with what each costs. Read it
   before starting anything that is not a slice against an existing phase's recipe.

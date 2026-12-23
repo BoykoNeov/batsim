@@ -1138,7 +1138,7 @@ impl CellModel {
                 chem.spm
                     .as_ref()
                     .map_or(no_rejection(EventFlags::empty()), |spm| {
-                        let (flags, delta_v, mean_excess_v, watts, _v_end, entropic_w) =
+                        let (flags, delta_v, mean_excess_v, watts, _v_end, entropic_w, outlet_as) =
                             ensemble::advance(
                                 s,
                                 spm,
@@ -1155,6 +1155,8 @@ impl CellModel {
                             reversal_w: watts.0,
                             reversal_mean_w: watts.1,
                             entropic_mean_w: entropic_w,
+                            deposited_as: outlet_as.0,
+                            oxidised_as: outlet_as.1,
                             ..no_rejection(flags)
                         }
                     })

@@ -375,7 +375,8 @@ pub struct Telemetry {
     /// `docs/plans/low-clamp-reversal.md`.
     ///
     /// A porous-electrode cell (`Spm`, `Dfn`) keeps the lithium it is pushed, so this stays
-    /// zero on such a pack **except** where an `Spm`'s electrolyte oxidises past full (Phase
+    /// zero on such a pack **except** where the electrolyte of an `Spm` or a many-particle cell
+    /// oxidises past full (Phase
     /// 13, `docs/plans/phase-13-past-full.md`): that charge crosses the terminals and moves no
     /// lithium out of the positive, so it is the oxidation's current that is reported here.
     /// Its heat is the cell's own, booked by the cell model, not at an `OCV(1.0)`.

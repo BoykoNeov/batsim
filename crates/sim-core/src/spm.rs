@@ -1034,27 +1034,27 @@ fn stored_split(s: &SpmState, i: f64) -> f64 {
 /// current once the two outlets have taken theirs. Inside the window both outlets are exactly
 /// `0.0` and both particles carry `i_p`, which is the single current every read used before.
 #[derive(Clone, Copy, Debug)]
-struct Division {
+pub(crate) struct Division {
     /// The particles' share of the cell current, after the reversal's.
-    i_p: f64,
+    pub(crate) i_p: f64,
     /// The negative particle's own current, `i_p − i_dep`.
-    i_n: f64,
+    pub(crate) i_n: f64,
     /// The positive particle's own current, `i_p − i_ox`.
-    i_pp: f64,
+    pub(crate) i_pp: f64,
     /// Deposition's share: negative while lithium deposits as metal, positive while it strips.
-    i_dep: f64,
+    pub(crate) i_dep: f64,
     /// The electrolyte oxidation's share, `<= 0`.
-    i_ox: f64,
+    pub(crate) i_ox: f64,
     /// Whether the negative's potential is the metal's (see [`negative_potential`]): metal was
     /// held at the step's start, or the step deposited some.
-    metal: bool,
+    pub(crate) metal: bool,
     /// The metal \[mol\] the step leaves; what [`advance`] commits.
-    metal_end_mol: f64,
+    pub(crate) metal_end_mol: f64,
 }
 
 impl Division {
     /// Inside the window: the one current, no outlet.
-    fn plain(i_p: f64, metal_mol: f64) -> Self {
+    pub(crate) fn plain(i_p: f64, metal_mol: f64) -> Self {
         Self {
             i_p,
             i_n: i_p,
@@ -1067,13 +1067,13 @@ impl Division {
     }
 
     /// Whether either outlet is in play, so the reads below leave the old arithmetic.
-    fn outlets(&self) -> bool {
+    pub(crate) fn outlets(&self) -> bool {
         self.metal || self.i_ox != 0.0
     }
 }
 
 /// `F/(R·T)` \[1/V\].
-fn f_over_rt(temp_k: f64) -> f64 {
+pub(crate) fn f_over_rt(temp_k: f64) -> f64 {
     FARADAY_C_PER_MOL / (GAS_CONSTANT_J_PER_MOL_K * temp_k)
 }
 
@@ -1083,7 +1083,7 @@ fn f_over_rt(temp_k: f64) -> f64 {
 /// irreversible Tafel form; the `− 1 − α·f·η` is this engine's, so that the current and its
 /// slope both start from zero at the onset (`docs/plans/phase-13-past-full.md`).
 #[must_use]
-fn oxidation_current(w: &Working<'_>, phi: f64) -> f64 {
+pub(crate) fn oxidation_current(w: &Working<'_>, phi: f64) -> f64 {
     let oc = &w.spm.overcharge;
     let eta = phi - oc.oxidation_onset_v;
     if eta.is_nan() || eta <= 0.0 {
@@ -1102,7 +1102,7 @@ fn oxidation_current(w: &Working<'_>, phi: f64) -> f64 {
 /// side is at least `u²/2` everywhere and at least `e^u/2` past 1.68). It stops when a step no
 /// longer moves `u` down — rounding — so the answer is the same bits on every run.
 #[must_use]
-fn oxidation_potential(w: &Working<'_>, i_ox: f64) -> f64 {
+pub(crate) fn oxidation_potential(w: &Working<'_>, i_ox: f64) -> f64 {
     let oc = &w.spm.overcharge;
     let c = -i_ox / (w.pos.g.area_m2 * oc.oxidation_exchange_a_per_m2);
     let mut u = if c > 0.0 && c.is_finite() {
@@ -1173,6 +1173,29 @@ fn bisect_rising(mut lo: f64, mut hi: f64, r: impl Fn(f64) -> f64) -> f64 {
     lo
 }
 
+/// One particle's charge edge \[A, discharge-positive\]: the current at which its end-of-step
+/// surface `c_s(i) = a − b·g·i` (as in [`current_window`]) reaches `surf`, or its bulk
+/// `mean − 3·dt·g·i/r_p` (as in [`bulk_window`]) reaches `bulk`, whichever comes first on a
+/// charge. `g` is the particle's flux per ampere. `−∞` where that is not finite.
+#[must_use]
+pub(crate) fn charge_edge(
+    (a, b): (f64, f64),
+    mean: f64,
+    (surf, bulk): (f64, f64),
+    g: f64,
+    r_p: f64,
+    dt: f64,
+) -> f64 {
+    let at_surface = (a - surf) / (b * g);
+    let at_bulk = (mean - bulk) / (3.0 * dt * g / r_p);
+    let e = at_surface.max(at_bulk);
+    if e.is_finite() {
+        e
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
 /// The most **charge** \[A, discharge-positive, so `<= 0`\] each particle can take over a step
 /// of `dt > 0`, `(negative, positive)`: the current that takes the negative's surface to the
 /// edge [`clamp_surface`] holds or its bulk to `c_max`, and the positive's surface to its edge
@@ -1188,22 +1211,17 @@ fn charge_edges(
     ends: (OuterShell, OuterShell),
     dt: f64,
 ) -> (f64, f64) {
-    // The surface: `c_s(i) = a − b·g·i`, as in [`current_window`]; the bulk:
-    // `c̄ − 3·dt·g·i/R_p`, as in [`bulk_window`].
     let edge = |c: &[f64], side: &Side<'_>, o: OuterShell, g: f64, surf: f64, bulk: f64| {
-        let n = c.len();
         let r_p = side.p.particle_radius_m;
-        let dr = r_p / n as f64;
-        let b = o.k / o.d + 0.5 * dr / side.d_s;
-        let a = (o.t - o.m) / o.d;
-        let at_surface = (a - surf) / (b * g);
-        let at_bulk = (mean_concentration(c) - bulk) / (3.0 * dt * g / r_p);
-        let e = at_surface.max(at_bulk);
-        if e.is_finite() {
-            e
-        } else {
-            f64::NEG_INFINITY
-        }
+        let dr = r_p / c.len() as f64;
+        charge_edge(
+            ((o.t - o.m) / o.d, o.k / o.d + 0.5 * dr / side.d_s),
+            mean_concentration(c),
+            (surf, bulk),
+            g,
+            r_p,
+            dt,
+        )
     };
     let (cn, cp) = (w.neg.p.c_max_mol_per_m3, w.pos.p.c_max_mol_per_m3);
     (
@@ -1271,7 +1289,43 @@ fn divide(
     dt: f64,
 ) -> Division {
     let m0 = s.metal_mol;
-    let (i_n, i_dep, metal_end_mol) = if m0 > 0.0 {
+    let (i_n, i_dep, metal_end_mol) = divide_negative(w, m0, e_n, i_p, dt);
+    let np = s.c_pos.len();
+    let phi = |x: f64| {
+        let k = if rev == 0.0 { x } else { x + rev };
+        half(
+            w,
+            pos.at(w.j_pos(x)),
+            np,
+            &w.pos,
+            w.j_pos(x),
+            -k / w.pos.g.area_m2,
+        )
+    };
+    let (i_pp, i_ox) = divide_positive(w, phi, e_p, i_p, p0);
+    Division {
+        i_p,
+        i_n,
+        i_pp,
+        i_dep,
+        i_ox,
+        metal: m0 > 0.0 || i_dep != 0.0,
+        metal_end_mol,
+    }
+}
+
+/// [`divide`]'s negative half, `(i_n, i_dep, metal at the end)`, from the metal `m0` \[mol\] the
+/// step starts with. The many-particle cell's negative is the same one particle and divides
+/// here too ([`crate::ensemble`]).
+#[must_use]
+pub(crate) fn divide_negative(
+    w: &Working<'_>,
+    m0: f64,
+    e_n: f64,
+    i_p: f64,
+    dt: f64,
+) -> (f64, f64, f64) {
+    if m0 > 0.0 {
         let per_amp = w.kappa * dt / FARADAY_C_PER_MOL;
         let cap = m0 / per_amp;
         let dep = i_p - e_n;
@@ -1285,24 +1339,24 @@ fn divide(
         (e_n, dep, -dep * w.kappa * dt / FARADAY_C_PER_MOL)
     } else {
         (i_p, 0.0, 0.0)
-    };
+    }
+}
+
+/// [`divide`]'s positive half for **one** particle, `(i_pp, i_ox)`: `phi(x)` is its potential
+/// when it carries `x`, `e_p` its edge, `p0` its potential at `i_p`.
+#[must_use]
+pub(crate) fn divide_positive(
+    w: &Working<'_>,
+    phi: impl Fn(f64) -> f64,
+    e_p: f64,
+    i_p: f64,
+    p0: f64,
+) -> (f64, f64) {
     let onset = w.spm.overcharge.oxidation_onset_v;
     let capped = i_p < 0.0 && i_p < e_p;
-    let (i_pp, i_ox) = if !capped && (p0.is_nan() || p0 <= onset) {
+    if !capped && (p0.is_nan() || p0 <= onset) {
         (i_p, 0.0)
     } else {
-        let np = s.c_pos.len();
-        let phi = |x: f64| {
-            let k = if rev == 0.0 { x } else { x + rev };
-            half(
-                w,
-                pos.at(w.j_pos(x)),
-                np,
-                &w.pos,
-                w.j_pos(x),
-                -k / w.pos.g.area_m2,
-            )
-        };
         let r = |x: f64| x + oxidation_current(w, phi(x)) - i_p;
         let lo = if capped { e_p } else { i_p };
         if capped && r(lo) > 0.0 {
@@ -1326,15 +1380,6 @@ fn divide(
                 (i_p, 0.0)
             }
         }
-    };
-    Division {
-        i_p,
-        i_n,
-        i_pp,
-        i_dep,
-        i_ox,
-        metal: m0 > 0.0 || i_dep != 0.0,
-        metal_end_mol,
     }
 }
 
@@ -1372,7 +1417,7 @@ fn stored_division(s: &SpmState, i: f64) -> Division {
 /// where the full graphite sits above 0 V — late in a long overcharge, as the particle's bulk
 /// fills — the law is Phase 12's as written.
 #[must_use]
-fn negative_potential(
+pub(crate) fn negative_potential(
     w: &Working<'_>,
     c_outer: f64,
     shells: usize,
