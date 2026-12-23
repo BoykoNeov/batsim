@@ -1011,6 +1011,14 @@ fn discharge_edge(w: &Working<'_>, s: &SpmState, ends: (OuterShell, OuterShell),
     }
 }
 
+/// Whether [`split`] reads [`discharge_edge`] at any current up to `i`. It does not on a cell
+/// with no deficit that is not discharging, which [`split_from`] answers before it looks.
+#[must_use]
+fn reads_discharge_edge(s: &SpmState, i: f64) -> bool {
+    let idle = s.soc_deficit == 0.0 && i <= 0.0;
+    !idle
+}
+
 /// The particles' share of `i` on a read where no time passes: what the step that produced
 /// this state left the reversal carrying is held, and the particles take the rest. `i`
 /// itself on every cell never driven past its edge, bit for bit.
@@ -1216,6 +1224,23 @@ fn charge_edges(
             0.0,
         ),
     )
+}
+
+/// [`charge_edges`] where [`divide`] reads them — a charging particle current `i_p`, or metal
+/// held — and `−∞`, no edge, where it does not.
+#[must_use]
+fn needed_charge_edges(
+    w: &Working<'_>,
+    s: &SpmState,
+    ends: (OuterShell, OuterShell),
+    i_p: f64,
+    dt: f64,
+) -> (f64, f64) {
+    if i_p < 0.0 || s.metal_mol > 0.0 {
+        charge_edges(w, s, ends, dt)
+    } else {
+        (f64::NEG_INFINITY, f64::NEG_INFINITY)
+    }
 }
 
 /// Divide the particles' share `i_p` \[A\] of a step of `dt > 0` between each particle and its
@@ -2004,11 +2029,28 @@ pub(crate) fn probe_at(
     // Past empty the particles carry only what empties their bulk, and the rest goes down
     // the reversal ramp (see [`split`]). Inside the window this is `(i, 0.0)` and the curve
     // is the particles' alone, bit for bit.
-    let hi = end.map_or(f64::INFINITY, |e| discharge_edge(&w, s, e, dt));
+    // Each edge is taken only for a current that reads it, on the side the difference
+    // quotient's furthest point reaches: a charge never reads the discharge edge, nor a
+    // discharge the charge edges, and each costs two means over the shells.
+    let h = 1.0e-6 * eff_capacity_ah;
+    let i = match current_window(&w, s, end) {
+        Some(range) if hold && end.is_some() => held(i, range, h),
+        _ => i,
+    };
+    let hi = match end {
+        Some(e) if reads_discharge_edge(s, i + h) => discharge_edge(&w, s, e, dt),
+        _ => f64::INFINITY,
+    };
     // Past full each particle stops at its own edge and an outlet takes the rest (see
     // [`divide`]). Inside the window the division is the plain one and the curve below is the
     // old expression, bit for bit, at the cost of the comparisons `divide` makes.
-    let edges = end.map(|e| charge_edges(&w, s, e, dt));
+    // The lowest share `divide` can be handed over the quotient's three points: the split at
+    // the lowest of them, or a discharge edge that is itself below zero (a bulk already past
+    // empty), which is all the particles carry above it.
+    let edges = end.map(|e| {
+        let low = split(&w, s, hi, i - h, dt).0.min(hi);
+        needed_charge_edges(&w, s, e, low, dt)
+    });
     let (nn, np) = (s.c_neg.len(), s.c_pos.len());
     let curve = |i: f64| match (end, edges) {
         (Some((neg, pos)), Some(edges)) => {
@@ -2044,11 +2086,6 @@ pub(crate) fn probe_at(
             v - reversal_drop(&w, rev, d)
         }
         _ => voltage_held(&w, s, &stored_division(s, i), i) - reversal_drop(&w, rev, s.soc_deficit),
-    };
-    let h = 1.0e-6 * eff_capacity_ah;
-    let i = match current_window(&w, s, end) {
-        Some(range) if hold && end.is_some() => held(i, range, h),
-        _ => i,
     };
     let r = -(curve(i + h) - curve(i - h)) / (2.0 * h);
     // `V` is strictly decreasing in `i`, so `r > 0` on any state the model can
@@ -2286,7 +2323,11 @@ pub(crate) fn advance(
     // everywhere inside the window.
     let (div, d_end) = if moves {
         let ends = step_ends(s, spm, &wk, dt);
-        let edge = discharge_edge(&wk, s, ends, dt);
+        let edge = if reads_discharge_edge(s, i) {
+            discharge_edge(&wk, s, ends, dt)
+        } else {
+            f64::INFINITY
+        };
         let (i_p, d) = split(&wk, s, edge, i, dt);
         let p0 = half(
             &wk,
@@ -2296,7 +2337,7 @@ pub(crate) fn advance(
             wk.j_pos(i_p),
             -i / wk.pos.g.area_m2,
         );
-        let edges = charge_edges(&wk, s, ends, dt);
+        let edges = needed_charge_edges(&wk, s, ends, i_p, dt);
         (divide(&wk, s, ends.1, edges, i_p, i - i_p, p0, dt), d)
     } else {
         (stored_division(s, i), s.soc_deficit)

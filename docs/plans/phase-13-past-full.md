@@ -247,6 +247,15 @@ oxidising its electrolyte and putting lithium back into that positive until the 
 to the onset — slowly, on the law's tail near `U_ox` (the first item above). It is the law as
 designed, and slice E's lesson can show it, but after a gross overcharge "rest" is not rest.
 
+**The cost, trimmed (2026-12-23).** A probe took both particles' charge edges on a discharge and the
+discharge edge on a charge, and neither reads the other. Each is now computed only for a current that
+reads it. Same step loop on a cloud container (four shared cores, so only the ratios compare with
+item 8), best of five alternating rounds: 1S1P 5660 ns before slice A, 6122 after it, **5774**
+trimmed (+8 % → +2 %); 1S10P 54 576, 59 585, **55 876** (+9 % → +2 %). What is left is the positive's
+potential for the onset test. Bit-identical: 210 runs hashed over every step's telemetry — one and
+three scattered cells, from 0.02, 0.5 and 0.98, seven demands, steps of 0 s to 1 h, driven past empty
+and past full.
+
 ## Exit
 
 On each porous model, a BMS-off constant-current overcharge keeps every particle inside
