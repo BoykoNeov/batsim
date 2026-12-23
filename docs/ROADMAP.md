@@ -368,7 +368,7 @@ where the rest-OCV gate refused to correct.
   the surface clamp freezes a full negative node's exchange current, the hold creeps it past full, and
   the discharge stalls on the clamp's kink at a residual floor (up to 4.4e-5 on the fine grid). A taper
   to zero at full fixed the coarse grid only and moved the overcharge tests; withdrawn; the owner chose a lesson without the hold (2026-10-18). **Fixed 2026-12-23** by Phase 13
-  slice C: no hold step out of range and no unconverged discharge step, on both grids.
+  slice C: no hold step out of range and no unconverged discharge step.
   **Counted 2026-10-20** (`phase-13-spike.md`): pushed on past full at a constant current with the BMS
   off, every porous model stores lithium its particles cannot hold — a negative at 1.4–1.8 of `c_max`,
   a positive at −0.2 to −0.8 — and whether the cell then ignites is decided by that artifact. Phase 13,
@@ -813,7 +813,7 @@ eighth, cost, missed (+7–10 % on an `Spm` step inside the window), trimmed to 
 Slice B (the many-particle cell, v32) built and scored 2026-12-23 (`phase-13-slice-b-ensemble.md`):
 nine of eleven met; an exposed LFP cell sheds a 1C or 3C overcharge's heat and ignites at 5C. Slice C
 (the `Dfn`, v33) built and scored the same day (`phase-13-slice-c-dfn.md`): ten of eleven met, runaway
-at 1C and 3C, and the cold hold (slice D) converges with it; missed, a 3 % cost on a charging step. After
+at 1C and 3C, and the cold hold converges with it, which closed slice D (owner, the same day); missed, a 3 % cost on a charging step. After
 a 3C overcharge some of the metal outlasts the next discharge. Slice E, the lesson, not started.
 
 *Exit (provisional).* On each porous model, a BMS-off constant-current overcharge keeps every

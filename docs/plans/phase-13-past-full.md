@@ -7,8 +7,9 @@ there; the owner answered this plan's three questions the same day (§"Owner que
 only at the edge on cells without the reaction, placeholders with sizing rules, and a lesson slice E.
 Slice B (the many-particle cell, v32) BUILT and SCORED 2026-12-23
 (`phase-13-slice-b-ensemble.md`). Slice C (the `Dfn`, v33) BUILT and SCORED the same day
-(`phase-13-slice-c-dfn.md`): ten of eleven met, and slice D's cold hold converges with it. Next: the
-owner's word on closing D, and slice E, the lesson.** ROADMAP H8's "no physics past FULL" bullet; `docs/ROADMAP.md` §3 "Phase 13".
+(`phase-13-slice-c-dfn.md`): ten of eleven met, and slice D's cold hold converges with it. Slice D
+CLOSED the same day by the owner's decision, with no change of its own (`dfn-cold-hold.md`, "Closed").
+Next: slice E, the lesson.** ROADMAP H8's "no physics past FULL" bullet; `docs/ROADMAP.md` §3 "Phase 13".
 
 ## What the phase does
 

@@ -1,8 +1,9 @@
 # A cold 4.2 V hold, and the `Dfn` discharge after it
 
-**Status: FIXED 2026-12-23 by Phase 13 slice C** (`phase-13-slice-c-dfn.md`): this note's two bars on the
-hold are met on both grids, plating on or off, and `a_cold_hold_leaves_a_discharge_that_converges` runs
-with the suite. A node now stops at its edge without its exchange current freezing or vanishing, and a
+**Status: FIXED 2026-12-23 by Phase 13 slice C, and Phase 13 slice D CLOSED on it the same day by the
+owner's decision** (`phase-13-slice-c-dfn.md`; the scores are in "Closed", at the end). This note's bars
+on the hold are met on the fine grid with plating on and on the recommended grid without, and
+`a_cold_hold_leaves_a_discharge_that_converges` runs with the suite. A node now stops at its edge without its exchange current freezing or vanishing, and a
 step that starts there is solved with the Butler–Volmer row written for the potential. What stalled the
 discharge was that row's shape in `j` beside full, more than the kink this note blamed. The bar "changes
 only steps that do not converge today" is **not** met: charges past full move, which was that slice's
@@ -134,3 +135,19 @@ changes only steps that do not converge today (commit-or-nothing, everything els
   lesson that runs on the flagged steps (190–250 ms each on the fine grid).
 
 The prototype is kept beside this note as `dfn-cold-hold-taper.patch` (a `git apply`-able diff of `crates/sim-core/src/dfn.rs` against 531f069), not in the engine.
+
+## Closed (2026-12-23, Phase 13 slice D)
+
+No engine change of its own: slice C's edge and its potential-form rows (`phase-13-slice-c-dfn.md`) are the
+fix, and `cold_hold.rs::a_cold_hold_leaves_a_discharge_that_converges` holds it. 1C to 4.2 V, held to C/20,
+then C/2 to 2.5 V, 1 s steps:
+
+| case | hold steps out of range | hold steps unconverged | discharge steps unconverged |
+| --- | --- | --- | --- |
+| fine grid, plating reaction, 0 °C | 0 | 0 | 0 of 6738 (was 1507 of 5777 under the taper) |
+| fine grid, plating reaction, −10 °C | 0 | 0 | 0 of 6551 |
+| recommended grid, threshold cell, 0 °C | 0 (was 1413) | 0 | 0 of 6741 (was 1146 of the first 1200) |
+
+Predictions 2 and 3 above, then, are met; 1 and 4 to 8 were the withdrawn taper's and are not re-scored.
+Not run: the fine grid with a threshold cell, and the recommended grid with the reaction. The Phase 12
+lesson keeps its charges without a hold; nothing now stops a later lesson from using one.

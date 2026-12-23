@@ -672,8 +672,8 @@ the previous one's tests pass.
   inside the window, trimmed to +2 % on 2026-12-23). Slice B (the many-particle cell, v32) built and
   scored 2026-12-23 (`docs/plans/phase-13-slice-b-ensemble.md`): nine of eleven met, runaway only at
   5C on an exposed LFP cell. Slice C (the `Dfn`, v33) built and scored the same day
-  (`docs/plans/phase-13-slice-c-dfn.md`): ten of eleven met, runaway at 1C and 3C, and slice D's cold
-  hold converges with it. Slice E, the lesson, next.
+  (`docs/plans/phase-13-slice-c-dfn.md`): ten of eleven met, runaway at 1C and 3C, and the cold
+  hold converges with it, which closed slice D (owner, 2026-12-23). Slice E, the lesson, next.
 - **Phases 14 and later** are proposed, not scheduled, in `docs/ROADMAP.md`, which also
   lists every hurdle the plan documents record as open, with what each costs. Read it
   before starting anything that is not a slice against an existing phase's recipe.
