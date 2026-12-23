@@ -303,45 +303,44 @@ fn retagged(bytes: &[u8], version: u32) -> Snapshot {
     snapshot
 }
 
-/// A v31-tagged snapshot is rejected by the version check, and the **same bytes**
-/// tagged v32 restore.
+/// A v32-tagged snapshot is rejected by the version check, and the **same bytes**
+/// tagged v33 restore.
 ///
 /// The pair is the test. Alone, the rejection is indistinguishable from
 /// deserialization failing; alone, the acceptance says only that the fixture is
 /// well-formed. Together they say the version field, and only the version field,
 /// decided.
 ///
-/// **At this bump the retag is the real case**: v32 appends four `f64`s to the many-particle
-/// state (Phase 13 slice B, `docs/plans/phase-13-slice-b-ensemble.md`), and this fixture is an
-/// equivalent-circuit pack, so its bytes are a v31 build's exactly. The stale blob v32 does move
-/// is measured at its field by
-/// [`a_v31_shaped_ensemble_state_reads_the_cells_factors_as_metal`]. (At v29 to v31 the same
-/// held; at v28 this pair was a stand-in: every chemistry's `[r0]` table moved, see
+/// **At this bump the retag is the real case**: v33 appends two fields to the `Dfn` state
+/// (Phase 13 slice C, `docs/plans/phase-13-slice-c-dfn.md`), and this fixture is an
+/// equivalent-circuit pack, so its bytes are a v32 build's exactly. The stale blob v33 does move
+/// is measured at its field by [`a_v32_shaped_dfn_state_fails_at_its_metal`]. (At v29 to v32 the
+/// same held; at v28 this pair was a stand-in: every chemistry's `[r0]` table moved, see
 /// [`a_v27_shaped_chemistry_fails_at_its_r0_table`].)
 #[test]
-fn the_version_field_is_what_rejects_a_v31_snapshot() {
+fn the_version_field_is_what_rejects_a_v32_snapshot() {
     assert_eq!(
-        SNAPSHOT_VERSION, 32,
-        "this test is written against the v31 -> v32 bump specifically. A later bump \
+        SNAPSHOT_VERSION, 33,
+        "this test is written against the v32 -> v33 bump specifically. A later bump \
          needs its own pair rather than this one renumbered: what a stale blob does under \
          the new layout is a fact about that layout change, and the answer has flipped \
          across this file's history — v15 'it does not parse at all', v16 'it parses, \
          wrongly and silently', v17 and v18 back to 'it does not parse at all', v19 to \
          v27 'for this fixture it parses fine and the version field is all there is' with \
          a model-specific sibling for each, v28 'it does not parse at all, at the r0 \
-         table, for every chemistry', and v29 to v32 back to 'the version field is all \
+         table, for every chemistry', and v29 to v33 back to 'the version field is all \
          there is' for this fixture. A renumbered assertion cannot inherit any of them."
     );
     let bytes = snapshot_bytes();
 
-    let stale = retagged(&bytes, 31);
+    let stale = retagged(&bytes, 32);
     assert_eq!(
         Pack::restore(&stale),
         Err(RestoreError::VersionMismatch {
-            found: 31,
+            found: 32,
             expected: SNAPSHOT_VERSION,
         }),
-        "a v31-tagged snapshot must be refused"
+        "a v32-tagged snapshot must be refused"
     );
 
     let current = retagged(&bytes, SNAPSHOT_VERSION);
@@ -914,11 +913,13 @@ fn a_v22_shaped_dfn_state_misparses_at_v23() {
         2.5_f64,
         tangent,
         1.0_f64, // capacity_factor
-        // Today's reader closes the state on v27's `film_thickness_m` and v29's `plating`,
-        // which postdate this test's question: two `None` tags, so what is read here is the
-        // v23 reader's answer.
+        // Today's reader closes the state on v27's `film_thickness_m`, v29's `plating` and
+        // v33's two fields, which postdate this test's question: two `None` tags, an empty
+        // list and a zero, so what is read here is the v23 reader's answer.
         0_u8,
         0_u8,
+        0_u64,
+        0.0_f64,
     ))
     .expect("a v22-shaped state and the cell field after it serialize");
     let read: sim_core::DfnState = bincode::deserialize(&v22_then_cell).expect(
@@ -1124,6 +1125,9 @@ fn a_v25_shaped_spm_state_reads_its_capacity_factor_as_a_film_tag() {
 /// tag, exactly as v26 did to an `Spm` cell: a scatter-free cell's `1.0` reads `None` and
 /// parses quietly, one byte out of step; a scattered factor's low byte is almost never 0 or
 /// 1, and bincode refuses any other tag. The field, not a snapshot, on its siblings' terms.
+///
+/// Since v33 the scatter-free one fails too, two fields on: past the two tags the rest of the
+/// factor is read as the metal store's length, and no list is that long.
 #[test]
 fn a_v26_shaped_dfn_state_reads_its_capacity_factor_as_a_film_tag() {
     let state = sim_core::DfnState {
@@ -1137,9 +1141,13 @@ fn a_v26_shaped_dfn_state_reads_its_capacity_factor_as_a_film_tag() {
         soc_deficit: 0.0,
         film_thickness_m: None,
         plating: None,
+        metal_mol_m2: Vec::new(),
+        oxidised_mol: 0.0,
     };
     let v26_then = |factor: f64| {
         let mut b = bincode::serialize(&state).expect("a state serializes");
+        // Since v33 an empty metal store's length and the oxidised counter close it.
+        b.truncate(b.len() - 16);
         // Since v29 a second `None`, the plating store's, follows the film's; a v26 state
         // had neither. A factor of 1.0's low two bytes are both zero, so both read `None`.
         assert_eq!(b.pop(), Some(0), "a `None` tag closes the v29 state");
@@ -1147,10 +1155,10 @@ fn a_v26_shaped_dfn_state_reads_its_capacity_factor_as_a_film_tag() {
         b.extend(bincode::serialize(&(factor, 1.0_f64)).expect("the cell's factors"));
         b
     };
-    let quiet: sim_core::DfnState = bincode::deserialize(&v26_then(1.0))
-        .expect("a scatter-free cell's factor has a zero low byte, so the v27 note says it parses");
-    assert_eq!(quiet.film_thickness_m, None);
-    assert_eq!(quiet.c_neg, state.c_neg);
+    assert!(
+        bincode::deserialize::<sim_core::DfnState>(&v26_then(1.0)).is_err(),
+        "since v33 the factor's own bytes are read as the metal store's length"
+    );
     let scattered = 0.97_f64;
     assert!(
         !matches!(scattered.to_bits() & 0xff, 0 | 1),
@@ -1297,7 +1305,8 @@ fn a_v28_shaped_aging_config_reads_its_accumulator_as_the_plating_model() {
 ///
 /// v29 appends `plating: Option<PlatedLithium>` after `film_thickness_m`. As at v27 the cell's
 /// factor follows the state: a scatter-free `1.0` has a zero low byte and reads as `None`,
-/// quietly; a scattered factor's is no tag and the read fails at the field.
+/// quietly at v29 — and since v33 fails at the metal store's length, which the factor's other
+/// seven bytes begin; a scattered factor's is no tag and the read fails at the field.
 #[test]
 fn a_v28_shaped_dfn_state_reads_its_capacity_factor_as_a_plating_tag() {
     let state = sim_core::DfnState {
@@ -1311,17 +1320,20 @@ fn a_v28_shaped_dfn_state_reads_its_capacity_factor_as_a_plating_tag() {
         soc_deficit: 0.0,
         film_thickness_m: None,
         plating: None,
+        metal_mol_m2: Vec::new(),
+        oxidised_mol: 0.0,
     };
     let v28_then = |factor: f64| {
         let mut b = bincode::serialize(&state).expect("a state serializes");
+        b.truncate(b.len() - 16); // v33's two fields, the store empty
         assert_eq!(b.pop(), Some(0), "a `None` tag closes the v29 state");
         b.extend(bincode::serialize(&(factor, 1.0_f64)).expect("the cell's factors"));
         b
     };
-    let quiet: sim_core::DfnState =
-        bincode::deserialize(&v28_then(1.0)).expect("a zero low byte reads as no store");
-    assert_eq!(quiet.plating, None);
-    assert_eq!(quiet.c_neg, state.c_neg);
+    assert!(
+        bincode::deserialize::<sim_core::DfnState>(&v28_then(1.0)).is_err(),
+        "since v33 the factor's other bytes are read as the metal store's length"
+    );
     assert!(
         bincode::deserialize::<sim_core::DfnState>(&v28_then(0.97)).is_err(),
         "a scattered factor's low byte is not a tag"
@@ -1496,4 +1508,39 @@ fn a_v31_shaped_ensemble_state_reads_the_cells_factors_as_metal() {
     // The positive control: a v32 state round-trips to itself.
     let back: sim_core::EnsembleState = bincode::deserialize(&bytes).expect("a v32 state");
     assert_eq!(back, v32);
+}
+
+/// A v32 `Dfn` state at v33 fails at the field that moved: v33 appends `metal_mol_m2`, a list,
+/// and `oxidised_mol` after `plating`, and in a `Cell` the state is followed by its
+/// `capacity_factor`, so a v33 reader takes that factor's eight bytes as the list's length. Any
+/// factor near one is above 4e18 read that way, and the read runs out of bytes. Unlike the other
+/// two porous models' four plain numbers (v31, v32), no cell of any scatter parses quietly.
+#[test]
+fn a_v32_shaped_dfn_state_fails_at_its_metal() {
+    let v33 = sim_core::DfnState {
+        c_e: vec![1000.0; 3],
+        c_neg: vec![vec![10_000.0; 2]; 2],
+        c_pos: vec![vec![30_000.0; 2]; 2],
+        u: vec![0.5; 4],
+        temp_k: 298.15,
+        i_last: 2.5,
+        tangent: Some((3.7, 0.02)),
+        soc_deficit: 0.0,
+        film_thickness_m: None,
+        plating: None,
+        metal_mol_m2: vec![1.0e-3, 2.0e-3],
+        oxidised_mol: 0.01,
+    };
+    let bytes = bincode::serialize(&v33).expect("a state serializes");
+    for factor in [1.0_f64, 0.97, 1.03] {
+        let mut v32_then_cell = bytes[..bytes.len() - (8 + 2 * 8 + 8)].to_vec();
+        v32_then_cell.extend(bincode::serialize(&(factor, 1.0_f64, 1.0_f64, 1.0_f64)).unwrap());
+        assert!(
+            bincode::deserialize::<sim_core::DfnState>(&v32_then_cell).is_err(),
+            "a factor of {factor} read as a metal store's length"
+        );
+    }
+    // The positive control: a v33 state round-trips to itself.
+    let back: sim_core::DfnState = bincode::deserialize(&bytes).expect("a v33 state");
+    assert_eq!(back, v33);
 }

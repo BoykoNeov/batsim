@@ -6,9 +6,9 @@
 //! electrolyte has run out. Past that the model has no physical answer — the solve either
 //! fails or converges on a particle surface past full, handed lithium it cannot hold.
 //! [`EventFlags::SURFACE_OUT_OF_RANGE`] reports the second, and changes no number. The
-//! `Spm` raises it on the same terms, and the last two tests hold it there: on a charge past
-//! full, and **not** past empty, where that model parks a surface on its clamp margin and
-//! rounding lands it a hair outside.
+//! `Spm` raises it on the same terms. Neither raises it on a charge past full, whose particles
+//! stop at their edges (Phase 13), nor the `Spm` past empty, where that model parks a surface
+//! on its clamp margin and rounding lands it a hair outside: the last three tests hold that.
 //!
 //! A solve that refuses the over-full answer was built and measured instead (the note): it
 //! finds nothing past the limit, and loses the current's lithium from the cell's books.
@@ -151,27 +151,30 @@ fn a_1c_discharge_through_its_cut_off_never_raises_it() {
     }
 }
 
-/// The other end of the range: a charge driven on past the 4.2 V ceiling fills a surface
-/// past full too, and how long that takes is set by the rate. From half charge at 10 s
-/// steps: 3 C crosses the ceiling at 30 s and is flagged from 250 s; 1 C crosses at 670 s and
-/// is flagged from 2090 s, nearly twenty-four minutes later.
+/// The other end of the range raises it no longer: a charge driven on past the 4.2 V ceiling
+/// stops each node's particles at their edges and sends the rest to the outlets (Phase 13
+/// slice C, `docs/plans/phase-13-slice-c-dfn.md`). Before the slice the same two drives, from
+/// half charge at 10 s steps, were flagged from 250 s at 3 C and from 2090 s at 1 C. The control
+/// is the oxidation: a run that reached no outlet would prove nothing.
 #[test]
-fn a_charge_driven_on_past_full_raises_it_sooner_the_faster_it_is() {
-    let first_flagged = |c_rate: f64, steps: usize| {
+fn a_charge_driven_on_past_full_is_not_flagged_since_its_particles_stop_at_their_edges() {
+    for (c_rate, steps) in [(3.0, 100), (1.0, 300)] {
         let mut p = pack(0.5, 10);
-        (1..=steps).find_map(|k| {
-            p.step(10.0, Demand::Current(-c_rate * Q_AH), &env())
-                .flags
-                .contains(EventFlags::SURFACE_OUT_OF_RANGE)
-                .then_some(10.0 * k as f64)
-        })
-    };
-    let fast = first_flagged(3.0, 30).expect("3 C is flagged within 300 s");
-    let slow = first_flagged(1.0, 220).expect("1 C is flagged within 2200 s");
-    assert!(
-        fast <= 300.0 && slow >= 2000.0,
-        "3 C at {fast} s, 1 C at {slow} s"
-    );
+        let mut oxidising = 0;
+        for k in 1..=steps {
+            let tele = p.step(10.0, Demand::Current(-c_rate * Q_AH), &env());
+            assert!(
+                !tele
+                    .flags
+                    .intersects(EventFlags::SURFACE_OUT_OF_RANGE | EventFlags::SOLVE_UNCONVERGED),
+                "{c_rate} C at {} s: {:?}",
+                10 * k,
+                tele.flags
+            );
+            oxidising += usize::from(tele.i_rejected_a < 0.0);
+        }
+        assert!(oxidising > 0, "{c_rate} C never reached an outlet");
+    }
 }
 
 /// An `Spm` drained past empty at 5 C is not flagged, and that is the test that chose the
@@ -199,7 +202,7 @@ fn an_spm_drained_past_empty_is_not_flagged_for_sitting_on_its_margin() {
 
 /// An `Spm` charged on past full at 3 C is **not** flagged: since Phase 13 slice A its
 /// particles stop at their edges and the rest goes to the outlets, so the over-full surface
-/// the `Dfn` still reaches cannot form (`docs/plans/phase-13-past-full.md`, "What the readings
+/// it used to reach cannot form (`docs/plans/phase-13-past-full.md`, "What the readings
 /// say past full"). Before the slice this same drive was first flagged at 600–700 s, nine
 /// minutes after the 4.2 V ceiling; the test was inverted then, and the control below is
 /// what keeps it from passing on a run that never reached an edge.

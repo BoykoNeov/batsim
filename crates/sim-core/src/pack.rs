@@ -638,9 +638,17 @@ use crate::{Demand, Env, Telemetry};
 /// `i_reversal_last`. Only an `SpmEnsemble` pack moves a byte, and a v31 one reads the cell's
 /// factors and health as the new fields, as v31 itself did to the `Spm` — measured by
 /// `snapshot_version.rs::a_v31_shaped_ensemble_state_reads_the_cells_factors_as_metal`; the pair
-/// test is `the_version_field_is_what_rejects_a_v31_snapshot`. Neither API version moves:
+/// test was `the_version_field_is_what_rejects_a_v31_snapshot`. Neither API version moves:
 /// `i_rejected_a` is now non-zero on such a pack too while its electrolyte oxidises.
-pub const SNAPSHOT_VERSION: u32 = 32;
+///
+/// v33 (the `Dfn` past full, Phase 13 slice C, `docs/plans/phase-13-slice-c-dfn.md`):
+/// [`crate::DfnState`] gains `metal_mol_m2`, one per negative node, and `oxidised_mol`, appended
+/// after `plating`. Only a `Dfn` pack moves a byte; what a v32 one does here is measured by
+/// `snapshot_version.rs::a_v32_shaped_dfn_state_fails_at_its_metal`, and the pair test is
+/// `the_version_field_is_what_rejects_a_v32_snapshot`. Neither API version moves:
+/// [`crate::Telemetry::i_rejected_a`] is now non-zero on such a pack too while its electrolyte
+/// oxidises.
+pub const SNAPSHOT_VERSION: u32 = 33;
 
 /// Convergence tolerance \[V\] for the pack's nonlinear current solve.
 ///
@@ -5140,7 +5148,9 @@ mod cell_footprint {
         // SNAPSHOT_VERSION 29: `plating`, an `Option<PlatedLithium>` (48 B, two `Vec`s, the
         // first one's pointer the `None`), the plated-lithium stores
         // (`docs/plans/phase-12-plating.md`). Paid by every `Dfn` cell, plating or not, on
-        // the heap block alone.
-        assert_eq!(size_of::<DfnState>(), 216, "DfnState");
+        // the heap block alone. 248 since SNAPSHOT_VERSION 33: `metal_mol_m2`, a `Vec<f64>`
+        // (24 B), and `oxidised_mol`, what a cell charged past full deposited and oxidised
+        // (`docs/plans/phase-13-slice-c-dfn.md`). On the heap block alone again.
+        assert_eq!(size_of::<DfnState>(), 248, "DfnState");
     }
 }

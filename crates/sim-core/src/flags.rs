@@ -26,16 +26,16 @@ bitflags! {
         /// **This flag means two different things depending on the cell model, and
         /// the difference is not guessable from the name.** For an equivalent
         /// circuit, state really was discarded: the charge is gone from the coulomb
-        /// count, and [`crate::Telemetry::i_rejected_a`] says how much. For a
-        /// `Dfn` cell nothing is discarded — the particle keeps the lithium it was pushed
-        /// and the flag reports only that the *SOC readout* has run past its window, so
-        /// `i_rejected_a` stays zero. On an `Spm` or a many-particle cell it means that too, and since Phase 13
-        /// it also rises on any step an **outlet** carried charge — lithium deposited as metal
+        /// count, and [`crate::Telemetry::i_rejected_a`] says how much. On a porous cell
+        /// (`Spm`, the many-particle cell, `Dfn`) it reports that the *SOC readout* has run
+        /// past its window, where nothing need have been discarded, and since Phase 13 it
+        /// also rises on any step an **outlet** carried charge — lithium deposited as metal
         /// on a full negative, or the electrolyte oxidised at the positive, which can run by
         /// potential before the readout leaves its window — with `i_rejected_a` carrying the
         /// oxidation's share. The readout's half kept, by the owner's decision of
         /// 2026-11-15: it is the warning a student sees 0.4–0.8 A·h before the negative is
-        /// truly full. See [`crate::spm::advance`] and `docs/plans/phase-13-past-full.md`.
+        /// truly full. (The plating reaction inside the window is not an outlet here; it has
+        /// [`Self::PLATING_RISK`].) See [`crate::spm::advance`] and `docs/plans/phase-13-past-full.md`.
         const SOC_CLAMPED_HIGH = 1 << 0;
         /// SOC hit the lower clamp (0.0): the cell is being discharged past empty.
         ///
@@ -246,14 +246,12 @@ bitflags! {
         /// surface 0.22 % past full, and this flag is the only thing that says so. An `Spm`
         /// discharged the same way, on past empty, never raises it.
         ///
-        /// A charge driven on past full raises it on both models, sooner the faster it is:
-        /// from half charge, a `Dfn` at 3 C is flagged 220 s past the 4.2 V ceiling and at
-        /// 1 C twenty-four minutes past it; an `Spm` nine and eighteen minutes past it; a
-        /// half-C charge on either, not in the nineteen minutes past it that were run. A
-        /// protected pack reaches none of these: the BMS caps the discharge at
-        /// `max_discharge_c`, 1.5 C on that cell, and stops a charge at its ceiling. Not
-        /// measured: long steps, voltage and power holds, parallel packs of `Dfn` cells, the
-        /// thermal network.
+        /// A charge driven on past full raises it on no model since Phase 13: every particle
+        /// stops at its own edge and the rest goes to a named reaction
+        /// (`docs/plans/phase-13-slice-c-dfn.md`). Before that both raised it, a `Dfn` at 3 C
+        /// 220 s past the 4.2 V ceiling. A protected pack does not reach the discharge's
+        /// either: the BMS caps it at `max_discharge_c`, 1.5 C on that cell. Not measured on
+        /// a discharge: long steps, voltage and power holds, the thermal network.
         ///
         /// # Why not a solve that refuses it
         /// One was built and measured on the `Dfn`: a Newton that keeps every surface inside

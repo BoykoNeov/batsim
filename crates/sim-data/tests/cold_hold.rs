@@ -231,8 +231,10 @@ fn report_jacobian_after_the_cold_hold() {
 /// to 2.5 V, 1 s steps — on the fine grid with the plating reaction at 0 °C and −10 °C, and on the
 /// recommended grid with a threshold cell at 0 °C. No hold step puts a surface out of range, and
 /// every discharge step converges.
+///
+/// Failed on every engine from the note's date to Phase 13 slice C, which solves a step that
+/// starts at a charge edge in a form with no trap beside its root (`sim_core::dfn`'s `solve`).
 #[test]
-#[ignore = "fails on the engine as it stands: the defect docs/plans/dfn-cold-hold.md records, not yet fixed"]
 fn a_cold_hold_leaves_a_discharge_that_converges() {
     let mut c = chem();
     // The drawn fades and both dendrite hazards off, so nothing but the electrochemistry moves.

@@ -292,6 +292,10 @@ fn solid_mol(profiles: &[Vec<f64>], e: &sim_core::ElectrodeParams, area: f64, ka
 
 /// Prediction 9: the charge passed equals the positive's lithium lost and the negative's gain
 /// plus everything plated, to rounding — at 1 s, and at 60 s where each step is sub-stepped.
+///
+/// Since Phase 13 slice C the positive's side counts the electrolyte's oxidation too: this charge,
+/// 2C at 0 °C, takes the positive's potential past the onset, and what the oxidation carries comes
+/// out of the electrolyte and not the particles (`docs/plans/phase-13-slice-c-dfn.md`).
 #[test]
 fn the_lithium_ledger_closes() {
     let chem = chem();
@@ -322,15 +326,16 @@ fn the_lithium_ledger_closes() {
         let pl = p.cell_plating(0, 0).unwrap();
         let plated = pl.reversible_mol + pl.dead_mol;
         let charge = passed_c / F;
+        let oxidised = s1.oxidised_mol / kappa;
         println!(
             "dt {dt}: charge {charge:.9e} mol, positive lost {pos_lost:.9e}, negative gained \
-             {neg_gain:.9e}, plated {plated:.6e} (reversible {:.3e})",
+             {neg_gain:.9e}, plated {plated:.6e} (reversible {:.3e}), oxidised {oxidised:.3e}",
             pl.reversible_mol
         );
         assert!(plated > 1.0e-6 * charge, "dt {dt}: the fixture must plate");
         assert!(
-            (pos_lost - charge).abs() <= 1.0e-9 * charge,
-            "dt {dt}: the positive's loss is not the charge passed"
+            (pos_lost + oxidised - charge).abs() <= 1.0e-9 * charge,
+            "dt {dt}: the positive's loss and the oxidation are not the charge passed"
         );
         assert!(
             (neg_gain + plated - charge).abs() <= 1.0e-9 * charge,

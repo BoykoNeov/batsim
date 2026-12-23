@@ -1109,17 +1109,18 @@ impl CellModel {
             }
             CellModel::Dfn(s) => {
                 Self::dfn_params(chem).map_or(no_rejection(EventFlags::empty()), |(spm, d)| {
-                    let (flags, delta_v, mean_excess_v, rev_w, entropic_w) = dfn::advance(
-                        s,
-                        spm,
-                        d,
-                        &chem.reversal,
-                        i,
-                        dt,
-                        eff_r0_factor,
-                        eff_capacity_ah * soh_capacity,
-                        v_node,
-                    );
+                    let (flags, delta_v, mean_excess_v, rev_w, entropic_w, outlet_as) =
+                        dfn::advance(
+                            s,
+                            spm,
+                            d,
+                            &chem.reversal,
+                            i,
+                            dt,
+                            eff_r0_factor,
+                            eff_capacity_ah * soh_capacity,
+                            v_node,
+                        );
                     // One correction in both slots: the network integrates the end-of-step
                     // overpotential too, which is what measured closest (see `dfn::advance`).
                     Advanced {
@@ -1128,6 +1129,8 @@ impl CellModel {
                         reversal_w: rev_w.0,
                         reversal_mean_w: rev_w.1,
                         entropic_mean_w: entropic_w,
+                        deposited_as: outlet_as.0,
+                        oxidised_as: outlet_as.1,
                         ..no_rejection(flags)
                     }
                 })

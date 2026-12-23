@@ -90,15 +90,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::aging::GAS_CONSTANT_J_PER_MOL_K;
 use crate::chem::{
-    DfnElectrode, DfnParams, ElectrodeParams, ElectrolyteRatio, PlatingParams, PowerTerm,
-    ReversalParams, SeiParams, SpmParams,
+    DfnElectrode, DfnParams, ElectrodeParams, ElectrolyteRatio, OverchargeParams, PlatingParams,
+    PowerTerm, ReversalParams, SeiParams, SpmParams,
 };
 use crate::flags::EventFlags;
 use crate::math;
 use crate::spm::{
-    c_surface, diffuse, energy_potential, film_growth_m, geometric_capacity_ah, mean_concentration,
-    ocp_at, ocp_at_slope, ocp_lookup, window_fraction_neg, window_fraction_pos, Geometry,
-    FARADAY_C_PER_MOL,
+    c_surface, diffuse, energy_potential, entropic_mean, film_growth_m, geometric_capacity_ah,
+    mean_concentration, ocp_at, ocp_at_slope, ocp_lookup, window_fraction_neg, window_fraction_pos,
+    Geometry, FARADAY_C_PER_MOL, SURFACE_EDGE,
 };
 
 /// Smallest number of finite volumes a region may be discretised into.
@@ -467,6 +467,18 @@ pub struct DfnState {
     /// keeps every such cell's arithmetic exactly what it was.
     #[serde(default)]
     pub plating: Option<PlatedLithium>,
+    /// Lithium deposited as metal on each **negative** node once its particles were full
+    /// \[mol per m² of particle interface\], on a cell that runs no plating reaction: the
+    /// negative's outlet past full (`docs/plans/phase-13-slice-c-dfn.md`). Reversible stored
+    /// charge, stripped by the law that deposits it. All zero on a cell never charged that
+    /// far, and always zero on one that runs the reaction, whose metal is [`Self::plating`]'s.
+    #[serde(default)]
+    pub metal_mol_m2: Vec<f64>,
+    /// Lithium \[mol\] the electrolyte's oxidation at the positive has put into the cell: the
+    /// charge it carried, over Faraday's constant, on the scale the particles move on. A
+    /// counter that only grows; the lithium book is particles + metal (or plated) − this.
+    #[serde(default)]
+    pub oxidised_mol: f64,
 }
 
 /// Lithium plated on one `Dfn` cell's negative electrode, per node, in [`DfnState::c_neg`]'s
@@ -531,6 +543,8 @@ impl DfnState {
             soc_deficit: 0.0,
             film_thickness_m: None,
             plating: None,
+            metal_mol_m2: vec![0.0; n_n],
+            oxidised_mol: 0.0,
         }
     }
 }
@@ -689,9 +703,60 @@ struct Sides<'a> {
     /// The temperature \[K\] the `[spm]` tables hold at (`SpmParams::t_ref_k`): where an
     /// electrode's entropy coefficient shifts its potential from (`spm::ocp_at`).
     t_ref_k: f64,
+    /// What a node past its particle's charge edge sends the rest to (`[spm.overcharge]`).
+    overcharge: &'a OverchargeParams,
+    /// The deposition law of [`Self::overcharge`] in the form [`plating_rate`] takes. No dead
+    /// share: a threshold cell's metal costs capacity through the threshold's own keys.
+    deposition: PlatingParams,
+    /// The negative's charge edge, full: `(c_edge, U(c_edge), i0/√c_e)`. See [`Edge`].
+    full: Edge,
+    /// The positive's charge edge, empty.
+    empty: Edge,
     /// The chemistry's SEI film constants, if it has any. Read only where the cell's own
     /// [`DfnState::film_thickness_m`] is `Some` too (see [`Film::of`]).
     sei: Option<&'a SeiParams>,
+}
+
+/// One electrode's **charge edge**: how far a charge may take its particles' surfaces, and
+/// what Butler–Volmer reads there. The other porous models' width ([`SURFACE_EDGE`]), not
+/// [`SURFACE_EDGE_FRACTION`]: at `1e-10` the room left, `c_max − c_s`, is known to no better
+/// than 1e-6 of itself, over the solve's tolerance (`docs/plans/phase-13-slice-c-dfn.md`).
+#[derive(Clone, Copy)]
+struct Edge {
+    /// Surface concentration \[mol/m³\] at the edge.
+    c: f64,
+    /// Open-circuit potential \[V\] there, at the cell's temperature.
+    u: f64,
+    /// Exchange current density there over `√c_e` \[A/m² per (mol/m³)^½\].
+    i0: f64,
+}
+
+impl Edge {
+    fn at(side: &Side<'_>, c: f64, temp_k: f64, t_ref_k: f64) -> Self {
+        let c_max = side.p.c_max_mol_per_m3;
+        Self {
+            c,
+            u: ocp_at(side.p, c / c_max, temp_k, t_ref_k),
+            i0: side.m_ref * (c * (c_max - c)).sqrt(),
+        }
+    }
+}
+
+impl Side<'_> {
+    /// `α·F/(R·T)` \[1/V\], the Butler–Volmer exponent's scale.
+    fn bv_scale(&self, temp_k: f64) -> f64 {
+        self.p.charge_transfer_alpha * FARADAY_C_PER_MOL / (GAS_CONSTANT_J_PER_MOL_K * temp_k)
+    }
+}
+
+/// Every particle's affine map over a step of `dt`: `(negative, positive)`.
+fn particles(s: &DfnState, sides: &Sides<'_>, dt: f64) -> (Vec<Particle>, Vec<Particle>) {
+    let of = |c: &[Vec<f64>], region: Region| {
+        c.iter()
+            .map(|c| particle_map(c, sides, region, dt))
+            .collect()
+    };
+    (of(&s.c_neg, Region::Neg), of(&s.c_pos, Region::Pos))
 }
 
 impl<'a> Sides<'a> {
@@ -728,11 +793,35 @@ impl<'a> Sides<'a> {
             sigma_eff: d.solid_conductivity_s_per_m
                 * powx(p.active_volume_fraction, d.bruggeman_electrode),
         };
+        let (neg, pos) = (
+            side(&spm.negative, &dfn.negative),
+            side(&spm.positive, &dfn.positive),
+        );
+        let oc = &spm.overcharge;
         Sides {
             kappa: geometric_capacity_ah(&spm.negative, Geometry::of(spm, &spm.negative))
                 / eff_capacity_ah,
-            neg: side(&spm.negative, &dfn.negative),
-            pos: side(&spm.positive, &dfn.positive),
+            full: Edge::at(
+                &neg,
+                (1.0 - SURFACE_EDGE) * spm.negative.c_max_mol_per_m3,
+                temp_k,
+                spm.t_ref_k,
+            ),
+            empty: Edge::at(
+                &pos,
+                SURFACE_EDGE * spm.positive.c_max_mol_per_m3,
+                temp_k,
+                spm.t_ref_k,
+            ),
+            overcharge: oc,
+            deposition: PlatingParams {
+                rate_constant_m_per_s: oc.deposition_rate_constant_m_per_s,
+                transfer_coefficient: oc.deposition_transfer_coefficient,
+                dead_share: 0.0,
+                short_hazard_per_dead_ah: 0.0,
+            },
+            neg,
+            pos,
             r_contact: spm.contact_resistance_ohm * eff_r0_factor,
             area_m2: spm.electrode_area_m2,
             temp_k,
@@ -835,7 +924,19 @@ struct Particle {
     prof0: Vec<f64>,
     /// Shell profile after the step at `j = 1 A/m²` — the other end of the affine map.
     prof1: Vec<f64>,
+    /// The reaction current \[A/m²\] that takes the surface to its charge edge over the step
+    /// ([`Edge`]), never one that would take it back from past there.
+    j_edge: f64,
+    /// The `φ_s − φ_e` \[V\] at which Butler–Volmer carries [`Self::j_edge`] in an electrolyte at
+    /// [`C_E_HELD_BOUND`], no film: on the inside of the real one at any lower concentration,
+    /// so a node on the inside of this is not held. It spares [`System::held`] its `asinh`.
+    w_bound: f64,
 }
+
+/// The electrolyte concentration \[mol/m³\] [`Particle::w_bound`] is taken at: ten times the
+/// shipped cells' nominal. A bound for a shortcut, not physics — past it the shortcut is not
+/// taken.
+const C_E_HELD_BOUND: f64 = 1.0e4;
 
 /// Build one particle's affine surface map by solving the **same** backward-Euler system
 /// twice, at two values of the local reaction current. Exact, because that system is
@@ -844,7 +945,12 @@ struct Particle {
 /// `kappa` is the capacity scale: the molar flux a unit reaction current density produces
 /// is `κ/F`, not `1/F`, which is the whole of how manufacturing scatter,
 /// [`crate::Fault::WeakCell`] and aging's `soh_capacity` reach a porous-electrode cell.
-fn particle_map(c_old: &[f64], e: &ElectrodeParams, d_s: f64, kappa: f64, dt: f64) -> Particle {
+fn particle_map(c_old: &[f64], sides: &Sides<'_>, region: Region, dt: f64) -> Particle {
+    let (side, edge, neg) = match region {
+        Region::Pos => (&sides.pos, &sides.empty, false),
+        Region::Neg | Region::Sep => (&sides.neg, &sides.full, true),
+    };
+    let (e, d_s, kappa) = (side.p, side.d_s, sides.kappa);
     let r_p = e.particle_radius_m;
     let mut prof0 = c_old.to_vec();
     diffuse(&mut prof0, r_p, d_s, 0.0, dt);
@@ -853,9 +959,19 @@ fn particle_map(c_old: &[f64], e: &ElectrodeParams, d_s: f64, kappa: f64, dt: f6
     diffuse(&mut prof1, r_p, d_s, flux_unit, dt);
     let surf0 = c_surface(&prof0, r_p, d_s, 0.0);
     let surf1 = c_surface(&prof1, r_p, d_s, flux_unit);
+    let beta = surf1 - surf0;
+    let j_edge = (edge.c - surf0) / beta;
+    let j_edge = if neg {
+        j_edge.min(0.0)
+    } else {
+        j_edge.max(0.0)
+    };
+    let x = j_edge / (2.0 * edge.i0 * C_E_HELD_BOUND.sqrt());
     Particle {
         c0: surf0,
-        beta: surf1 - surf0,
+        beta,
+        j_edge,
+        w_bound: edge.u + math::asinh(x) / side.bv_scale(sides.temp_k),
         prof0,
         prof1,
     }
@@ -907,6 +1023,15 @@ struct System<'a> {
     /// The plating reaction, on a cell that runs it; `None` leaves every row exactly the
     /// arithmetic it had before Phase 12.
     plating: Option<Plating<'a>>,
+    /// Whether the step can reach a charge edge or an outlet at all ([`reaches_edges`]); where
+    /// it cannot, every row is the arithmetic it had before Phase 13.
+    edges: bool,
+    /// Write each Butler–Volmer row solved for the potential instead of the current: the same
+    /// root by a road that is monotone near a charge edge. See [`solve`].
+    potential_rows: bool,
+    /// The metal deposited past full per negative node at the start of the step
+    /// \[mol/m²\], on a cell that runs no plating reaction ([`DfnState::metal_mol_m2`]).
+    metal: &'a [f64],
 }
 
 /// One cell's plating reaction as a solve sees it: the chemistry's law and the reversible
@@ -1157,6 +1282,120 @@ impl<'a> System<'a> {
         ))
     }
 
+    /// Whether the unknowns push node `i` past its particle's charge edge: `Some((j_e, w_e,
+    /// ∂w_e/∂c_e))` with `j_e` the reaction current \[A/m²\] that takes its surface exactly to
+    /// the edge over the step and `w_e` the `φ_s − φ_e` at which Butler–Volmer carries it.
+    ///
+    /// Read off the node's **potential**, not its surface: short of `w_e` the Butler–Volmer row
+    /// keeps the surface inside by itself, past it the row is `j = j_e`, and the two meet at
+    /// `w_e`. So the current is continuous, and a rest or a discharge, which moves `w` back,
+    /// finds the ordinary reaction there with a finite exchange current: "no reaction" is not a
+    /// root, which is what the taper of `docs/plans/dfn-cold-hold.md` failed on.
+    fn held(&self, u: &[f64], t: &Transport, i: usize) -> Option<(f64, f64, f64)> {
+        if !self.edges {
+            return None;
+        }
+        let w = u[NVAR * i + PHIS] - u[NVAR * i + PHIE];
+        let (part, edge, neg) = match self.grid.region(i) {
+            Region::Neg => (self.parts_neg.get(i)?, &self.sides.full, true),
+            Region::Pos => (
+                self.parts_pos.get(i - self.grid.first_pos())?,
+                &self.sides.empty,
+                false,
+            ),
+            Region::Sep => return None,
+        };
+        let inside = if neg {
+            w >= part.w_bound
+        } else {
+            w <= part.w_bound
+        };
+        if inside && t.ce <= C_E_HELD_BOUND {
+            return None;
+        }
+        let j_e = part.j_edge;
+        let side = self.sides.side(self.grid.region(i))?;
+        let x = j_e / (2.0 * edge.i0 * t.ce.sqrt());
+        let scale = side.bv_scale(self.sides.temp_k);
+        let r_film = self.film.filter(|_| neg).map_or(0.0, |f| f.r_area(i));
+        let w_e = edge.u + math::asinh(x) / scale + j_e * r_film;
+        let past = if neg { w < w_e } else { w > w_e };
+        past.then(|| {
+            (
+                j_e,
+                w_e,
+                -x / (2.0 * t.ce * scale * (1.0 + x * x).sqrt()) * t.live,
+            )
+        })
+    }
+
+    /// The current a node's interface carries **beside intercalation** and `∂η/∂j`, or `None`
+    /// where it carries none — a branch rather than a zero, so a cell inside its window adds
+    /// nothing to any row.
+    ///
+    /// * At the negative of a cell on the plating reaction: [`Self::plating`], always.
+    /// * At the negative of any other: the deposition law of `[spm.overcharge]`, at a node held
+    ///   at its edge or holding metal, counted from the lower of lithium's 0 V and the node's
+    ///   own `w_e` (the owner's reference, [`crate::spm`]'s `negative_potential`), so it starts
+    ///   from zero where intercalation stops.
+    /// * At the positive: the electrolyte's oxidation, exactly nothing up to its onset.
+    fn outlet(&self, u: &[f64], t: &Transport, i: usize) -> Option<(PlatingRate, f64)> {
+        if !self.edges {
+            return self.plating(u, t, i);
+        }
+        match self.grid.region(i) {
+            Region::Sep => None,
+            Region::Neg if self.plating.is_some() => self.plating(u, t, i),
+            Region::Neg => {
+                let q = self.metal.get(i).copied().unwrap_or(0.0);
+                let held = self.held(u, t, i);
+                if held.is_none() && q <= 0.0 {
+                    return None;
+                }
+                let w = u[NVAR * i + PHIS] - u[NVAR * i + PHIE];
+                let (from, dfrom_dce) = match held {
+                    Some((_, w_e, dw)) if w_e < 0.0 => (w_e, dw),
+                    _ => (0.0, 0.0),
+                };
+                let mut p = plating_rate(
+                    &self.sides.deposition,
+                    w - from,
+                    t.ce,
+                    t.live,
+                    q,
+                    self.dt,
+                    self.sides.temp_k,
+                );
+                // Short of its edge a node only strips: the metal is the edge's outlet.
+                if held.is_none() && p.j < 0.0 {
+                    return None;
+                }
+                p.dj_dce -= p.dj_deta * dfrom_dce;
+                Some((p, 0.0))
+            }
+            Region::Pos => {
+                let oc = self.sides.overcharge;
+                let eta = u[NVAR * i + PHIS] - u[NVAR * i + PHIE] - oc.oxidation_onset_v;
+                if eta.is_nan() || eta <= 0.0 {
+                    return None;
+                }
+                let f = oc.oxidation_transfer_coefficient * FARADAY_C_PER_MOL
+                    / (GAS_CONSTANT_J_PER_MOL_K * self.sides.temp_k);
+                let e = math::exp_m1(f * eta);
+                let i0 = oc.oxidation_exchange_a_per_m2;
+                Some((
+                    PlatingRate {
+                        j: i0 * (e - f * eta),
+                        dj_deta: i0 * f * e,
+                        dj_dce: 0.0,
+                        dj_dq: 0.0,
+                    },
+                    0.0,
+                ))
+            }
+        }
+    }
+
     /// Butler–Volmer pieces at one electrode node: the exchange current, the sinh
     /// argument, and the surface concentration the kinetics saw.
     fn kinetics(&self, u: &[f64], t: &Transport, i: usize) -> Kinetics {
@@ -1223,6 +1462,12 @@ impl<'a> System<'a> {
         }
     }
 
+    /// Representative current density \[A/m²\] of the step: what [`row_scale`] divides the
+    /// charge and reaction rows by, and what makes a potential row commensurate with them.
+    fn i_ref(&self) -> f64 {
+        self.i_app.abs().max(1.0)
+    }
+
     /// The full residual vector. Together with [`Self::jacobian`] this is the only place
     /// the physics lives, and the two are written against the same equations in the same
     /// order so a reader can check them against each other line by line.
@@ -1236,9 +1481,9 @@ impl<'a> System<'a> {
         let jr = |i: usize| u[NVAR * i + JJ];
 
         for i in 0..n {
-            // Every reaction the node's interface carries: intercalation, and plating where
-            // the cell runs it.
-            let jt = match self.plating(u, &tr[i], i) {
+            // Every reaction the node's interface carries: intercalation, plating where the cell
+            // runs it, and past full the deposition and the oxidation.
+            let jt = match self.outlet(u, &tr[i], i) {
                 Some((p, _)) => jr(i) + p.j,
                 None => jr(i),
             };
@@ -1302,16 +1547,24 @@ impl<'a> System<'a> {
             } else {
                 is(i)
             };
-            // The solid carries both reactions; the particle (the Butler–Volmer row
+            // The solid carries every reaction; the particle (the Butler–Volmer row
             // below) sees intercalation alone.
-            let jt = match self.plating(u, &tr[i], i) {
+            let jt = match self.outlet(u, &tr[i], i) {
                 Some((p, _)) => jr(i) + p.j,
                 None => jr(i),
             };
             r[NVAR * i + PHIS] = (is_r - is_l) + g.a_s[i] * jt * g.h[i];
 
+            if let Some((j_e, ..)) = self.held(u, &tr[i], i) {
+                r[NVAR * i + JJ] = jr(i) - j_e;
+                continue;
+            }
             let k = self.kinetics(u, &tr[i], i);
-            r[NVAR * i + JJ] = jr(i) - 2.0 * k.i0 * math::sinh(k.arg);
+            r[NVAR * i + JJ] = if self.potential_rows {
+                self.i_ref() * (math::asinh(jr(i) / (2.0 * k.i0)) - k.arg)
+            } else {
+                jr(i) - 2.0 * k.i0 * math::sinh(k.arg)
+            };
         }
     }
 
@@ -1352,9 +1605,9 @@ impl<'a> System<'a> {
                 band.add(row_ce, NVAR * (i - 1) + CE, -f + df_lo * tr[i - 1].dd * dc);
             }
 
-            // --- plating's share of the reaction in both electrolyte rows. Row 0's is
-            // overwritten by the gauge below, as intercalation's is.
-            if let Some((p, deta_dj)) = self.plating(u, &tr[i], i) {
+            // --- the outlets' share of the reaction (plating, deposition, oxidation) in both
+            // electrolyte rows. Row 0's is overwritten by the gauge below, as intercalation's is.
+            if let Some((p, deta_dj)) = self.outlet(u, &tr[i], i) {
                 for (row, w) in [
                     (
                         row_ce,
@@ -1423,7 +1676,7 @@ impl<'a> System<'a> {
                 continue;
             }
             band.add(row_ps, NVAR * i + JJ, g.a_s[i] * g.h[i]);
-            if let Some((p, deta_dj)) = self.plating(u, &tr[i], i) {
+            if let Some((p, deta_dj)) = self.outlet(u, &tr[i], i) {
                 let w = g.a_s[i] * g.h[i];
                 band.add(row_ps, NVAR * i + PHIS, w * p.dj_deta);
                 band.add(row_ps, NVAR * i + PHIE, -w * p.dj_deta);
@@ -1443,7 +1696,27 @@ impl<'a> System<'a> {
                 band.add(row_ps, NVAR * (i + 1) + PHIS, -s);
             }
 
+            if self.held(u, &tr[i], i).is_some() {
+                band.add(row_j, NVAR * i + JJ, 1.0);
+                continue;
+            }
             let k = self.kinetics(u, &tr[i], i);
+            if self.potential_rows {
+                // r_j = i_ref·[asinh(x) − scale·η], x = j/(2·i0(c_e, c_s(j)))
+                let i_ref = self.i_ref();
+                let x = u[NVAR * i + JJ] / (2.0 * k.i0);
+                let g = i_ref / (1.0 + x * x).sqrt();
+                let deta_dj = -k.docp_dcs * k.dcs_dj - k.r_film;
+                band.add(row_j, NVAR * i + PHIS, -i_ref * k.scale);
+                band.add(row_j, NVAR * i + PHIE, i_ref * k.scale);
+                band.add(row_j, NVAR * i + CE, -g * x * k.di0_dce / k.i0);
+                band.add(
+                    row_j,
+                    NVAR * i + JJ,
+                    g * (0.5 - x * k.di0_dcs * k.dcs_dj) / k.i0 - i_ref * k.scale * deta_dj,
+                );
+                continue;
+            }
             let sh = math::sinh(k.arg);
             let ch = math::cosh(k.arg);
             // r_j = j − 2·i0(c_e, c_s(j))·sinh(scale·η(φ_s, φ_e, c_s(j)))
@@ -1654,6 +1927,9 @@ struct StepSetup<'a> {
     parts_pos: Vec<Particle>,
     /// Nominal electrolyte concentration \[mol/m³\], for the residual's row scaling.
     c_e0: f64,
+    /// Whether the charge edges and the outlets are in the solve. `false` only where a solve
+    /// with them failed ([`solve_or_set_aside`]).
+    edges: bool,
 }
 
 /// Assemble the per-step, per-`dt` half of a solve's inputs from the cell's state.
@@ -1671,21 +1947,15 @@ fn setup_for<'a>(
     grid: &'a Grid,
     dt: f64,
 ) -> StepSetup<'a> {
+    let (parts_neg, parts_pos) = particles(s, sides, dt);
     StepSetup {
         sides,
         grid,
         dfn,
-        parts_neg: s
-            .c_neg
-            .iter()
-            .map(|c| particle_map(c, &spm.negative, sides.neg.d_s, sides.kappa, dt))
-            .collect(),
-        parts_pos: s
-            .c_pos
-            .iter()
-            .map(|c| particle_map(c, &spm.positive, sides.pos.d_s, sides.kappa, dt))
-            .collect(),
+        parts_neg,
+        parts_pos,
         c_e0: spm.c_e_mol_per_m3,
+        edges: true,
     }
 }
 
@@ -1718,7 +1988,140 @@ fn setup_for<'a>(
 /// only — up to fifteen, against the one a converging step pays. After both, the one-hour
 /// voltage holds of `docs/plans/dfn-long-step-holds.md`'s sweep converge on all 405 held
 /// targets (they failed on 269 before); with the step-length retry alone, three did not.
+///
+/// # Near a charge edge, the reaction rows are solved for the potential
+/// `j = 2·i0(c_s(j))·sinh(scale·η)` has a trap beside its root at a surface a hair short of
+/// full that the potential asks to **discharge**: `i0` rises there as the square root of the
+/// room left, so the row's residual first falls and then rises with `j`, and a Newton started
+/// short of that minimum walks the surface to full, where the exchange current is gone and no
+/// root is. Every discharge begun on a full node starts exactly there; it is what stalled the
+/// one after a cold hold (`docs/plans/dfn-cold-hold.md`). The same equation as
+/// `asinh(j/2·i0) = scale·η` is monotone in `j` on both sides of rest, and has the same root.
+///
+/// So a step that starts with a node at its charge edge is solved in that form first
+/// ([`starts_at_an_edge`]), a charge or a rest that fails with a node there is tried again in
+/// it (a discharge driven past empty can leave a node anywhere, and is not this), and every
+/// other solve is the arithmetic it always was, bit for bit. The first of those retries starts
+/// from the cell at rest ([`rest_guess`]): when the current reverses, the last field has every
+/// full node held about a volt from the answer, and a Newton started there creeps across one
+/// node's release after another until its iterations run out.
 fn solve(s: &DfnState, setup: &StepSetup<'_>, i: f64, dt: f64) -> Solved {
+    let near = setup.edges && starts_at_an_edge(s, setup);
+    let first = solve_as(s, setup, i, dt, near);
+    if first.converged || !i.is_finite() || !setup.edges {
+        return first;
+    }
+    if near || (i <= 0.0 && at_an_edge(setup, &first.u)) {
+        let rest = rest_guess(s, setup);
+        let from_rest = solve_from(s, setup, i, dt, Some(&rest), true);
+        if from_rest.converged {
+            return from_rest;
+        }
+        // A pack's own trial can ask several C of a cell it has just stopped charging: up to it
+        // in eighths, each stage from the last one's answer.
+        const STAGES: u32 = 8;
+        let mut guess = rest;
+        for m in 1..=STAGES {
+            let i_m = i * f64::from(m) / f64::from(STAGES);
+            let r = solve_from(s, setup, i_m, dt, Some(&guess), true);
+            if !r.converged {
+                break;
+            }
+            if m == STAGES {
+                return r;
+            }
+            guess = r.u;
+        }
+        let other = solve_as(s, setup, i, dt, !near);
+        if other.converged {
+            return other;
+        }
+    }
+    first
+}
+
+/// [`solve`], and where it fails with the charge edges and the outlets live, the same solve with
+/// both set aside: the arithmetic from before Phase 13, which books nothing past full. Reported
+/// unconverged even where that one converges, since it is an answer with no edge in it.
+///
+/// `docs/plans/plating-unconverged-runaway.md`'s rule, for the same reason. An unconverged field
+/// is not a state, and what the edges and the outlets make of one ran off to NaN within a minute
+/// of an electrolyte running dry (0 °C and −10 °C, 2C, a filmed cell), where the old rows stay
+/// finite. `setup` is left as the solve handed back used it, for the caller to book and commit by.
+fn solve_or_set_aside(s: &DfnState, setup: &mut StepSetup<'_>, i: f64, dt: f64) -> Solved {
+    let solved = solve(s, setup, i, dt);
+    if solved.converged || !i.is_finite() || !(setup.edges && reaches_edges(s, setup, i)) {
+        return solved;
+    }
+    setup.edges = false;
+    let mut without = solve(s, setup, i, dt);
+    without.converged = false;
+    without
+}
+
+/// How near a charge edge, as a fraction of `c_max` from full or empty, a surface has to be for
+/// the potential form of the reaction rows ([`solve`]): ten times the edge's own width.
+const NEAR_EDGE: f64 = 10.0 * SURFACE_EDGE;
+
+/// Whether any particle surface the unknowns `u` imply is within [`NEAR_EDGE`] of its charge
+/// edge: a negative one full or a positive one empty.
+fn at_an_edge(setup: &StepSetup<'_>, u: &[f64]) -> bool {
+    let (n_c, p_c) = (
+        setup.sides.neg.p.c_max_mol_per_m3,
+        setup.sides.pos.p.c_max_mol_per_m3,
+    );
+    let first_pos = setup.grid.first_pos();
+    let surface = |part: &Particle, nd: usize| part.c0 + part.beta * u[NVAR * nd + JJ];
+    let mut neg = setup.parts_neg.iter().enumerate();
+    let mut pos = setup.parts_pos.iter().enumerate();
+    neg.any(|(k, p)| surface(p, k) > (1.0 - NEAR_EDGE) * n_c)
+        || pos.any(|(k, p)| surface(p, first_pos + k) < NEAR_EDGE * p_c)
+}
+
+/// Whether a step at `i` can put a node at its charge edge or run an outlet: a charge or a rest,
+/// or a cell that starts at an edge, holding metal, or oxidising. A discharge from inside the
+/// window cannot, and one driven past empty can fail with its iterates anywhere, where these
+/// branches would only move the wreckage (`docs/plans/phase-13-slice-c-dfn.md`).
+fn reaches_edges(s: &DfnState, setup: &StepSetup<'_>, i: f64) -> bool {
+    let onset = setup.sides.overcharge.oxidation_onset_v;
+    let nodes = s.u.chunks_exact(NVAR).skip(setup.grid.first_pos());
+    i <= 0.0
+        || s.metal_mol_m2.iter().any(|&q| q > 0.0)
+        || starts_at_an_edge(s, setup)
+        || nodes.into_iter().any(|n| n[PHIS] - n[PHIE] > onset)
+}
+
+/// Whether the step starts with a node at its charge edge: [`at_an_edge`] at the last step's
+/// reaction currents, which the state carries.
+fn starts_at_an_edge(s: &DfnState, setup: &StepSetup<'_>) -> bool {
+    s.u.len() == NVAR * setup.grid.n() && at_an_edge(setup, &s.u)
+}
+
+/// A starting guess that owes the last step's current nothing: no reaction anywhere, each
+/// electrode node at the potential of its zero-current surface, the electrolyte as stored and
+/// at one potential.
+fn rest_guess(s: &DfnState, setup: &StepSetup<'_>) -> Vec<f64> {
+    let (grid, sides) = (setup.grid, setup.sides);
+    let mut u = vec![0.0; NVAR * grid.n()];
+    for (k, &c) in s.c_e.iter().enumerate() {
+        u[NVAR * k + CE] = c;
+    }
+    let mut seed = |side: &Side<'_>, parts: &[Particle], first: usize| {
+        for (k, p) in parts.iter().enumerate() {
+            let x = p.c0 / side.p.c_max_mol_per_m3;
+            u[NVAR * (first + k) + PHIS] = ocp_at(side.p, x, sides.temp_k, sides.t_ref_k);
+        }
+    };
+    seed(&sides.neg, &setup.parts_neg, 0);
+    seed(&sides.pos, &setup.parts_pos, grid.first_pos());
+    u
+}
+
+/// [`solve`] with its reaction rows in one form throughout, both retries included.
+fn solve_as(s: &DfnState, setup: &StepSetup<'_>, i: f64, dt: f64, potential_rows: bool) -> Solved {
+    let solve_from = |s: &DfnState, setup: &StepSetup<'_>, i: f64, dt: f64, g: Option<&[f64]>| {
+        solve_from(s, setup, i, dt, g, potential_rows)
+    };
     let first = solve_from(s, setup, i, dt, None);
     if first.converged || !i.is_finite() {
         return first;
@@ -1756,21 +2159,15 @@ fn solve(s: &DfnState, setup: &StepSetup<'_>, i: f64, dt: f64) -> Solved {
         let mut reached = true;
         for h in (1..=halvings).rev() {
             let dt_h = dt * 0.5_f64.powi(h);
+            let (parts_neg, parts_pos) = particles(s, sides, dt_h);
             let rung = StepSetup {
                 sides,
                 grid: setup.grid,
                 dfn: setup.dfn,
-                parts_neg: s
-                    .c_neg
-                    .iter()
-                    .map(|c| particle_map(c, sides.neg.p, sides.neg.d_s, sides.kappa, dt_h))
-                    .collect(),
-                parts_pos: s
-                    .c_pos
-                    .iter()
-                    .map(|c| particle_map(c, sides.pos.p, sides.pos.d_s, sides.kappa, dt_h))
-                    .collect(),
+                parts_neg,
+                parts_pos,
                 c_e0: setup.c_e0,
+                edges: setup.edges,
             };
             let r = solve_from(s, &rung, i, dt_h, guess.as_deref());
             if !r.converged {
@@ -1797,13 +2194,15 @@ fn solve_from(
     i: f64,
     dt: f64,
     guess: Option<&[f64]>,
+    potential_rows: bool,
 ) -> Solved {
     let grid = setup.grid;
     let sides = setup.sides;
     let n = grid.n();
     let m = NVAR * n;
     let i_app = i / sides.area_m2;
-    let sys = system(s, setup, i, dt);
+    let mut sys = system(s, setup, i, dt);
+    sys.potential_rows = potential_rows;
 
     // Start from the previous step's converged vector, but re-seed the concentration slots
     // from the stored field: they are the same quantity, and a step that ended badly must
@@ -1909,6 +2308,9 @@ fn solve_from(
     // was taken one Newton step short of the answer. That costs one assembly and one
     // factorisation, and buys a tangent that is actually tangent to the curve at the point
     // reported.
+    // In the rows' own form whichever the solve used: [`sub_step_sensitivity`] writes its
+    // right-hand side against that one, and at the root the two give the same tangent.
+    sys.potential_rows = false;
     sys.transports(&u, &mut tr);
     sys.jacobian(&u, &tr, &mut band);
     let mut dv_di = 0.0;
@@ -1948,6 +2350,9 @@ fn system<'a>(s: &'a DfnState, setup: &'a StepSetup<'a>, i: f64, dt: f64) -> Sys
         film: Film::of(s, sides),
         electrolyte: electrolyte_ratio(setup.dfn, sides.temp_k),
         plating: Plating::of(s, setup.dfn),
+        edges: setup.edges && reaches_edges(s, setup, i),
+        potential_rows: false,
+        metal: &s.metal_mol_m2,
     }
 }
 
@@ -1976,8 +2381,61 @@ fn commit(s: &mut DfnState, setup: &StepSetup<'_>, solved: &Solved) {
     s.u.clone_from(&solved.u);
 }
 
+/// What the outlets past full carried at one converged field \[A, discharge-positive\]:
+/// `(deposition, oxidation)`, and with it the metal each negative node ends the step on. Booked
+/// into `s` before [`commit`] moves the particles, off the very function the charge rows
+/// carried ([`System::outlet`]), so the lithium the solve moved and the lithium booked are one
+/// number. The deposition is a threshold cell's; the plating reaction's is [`march`]'s to book.
+fn book_outlets(s: &mut DfnState, setup: &StepSetup<'_>, u: &[f64], i: f64, dt: f64) -> (f64, f64) {
+    let (grid, sides) = (setup.grid, setup.sides);
+    let mut dep = 0.0;
+    let mut ox = 0.0;
+    let mut metal: Option<Vec<f64>> = None;
+    {
+        let sys = system(s, setup, i, dt);
+        if !sys.edges {
+            return (0.0, 0.0);
+        }
+        let w = |k: usize| u[NVAR * k + PHIS] - u[NVAR * k + PHIE];
+        if s.plating.is_none() {
+            for k in 0..grid.n_n {
+                let q = s.metal_mol_m2.get(k).copied().unwrap_or(0.0);
+                if q <= 0.0 && w(k) >= sides.full.u {
+                    continue;
+                }
+                let t = sys.transport(u[NVAR * k + CE], k);
+                if let Some((p, _)) = sys.outlet(u, &t, k) {
+                    dep += p.j * sides.neg.a_s * sides.area_m2 * grid.h[k];
+                    let m = metal.get_or_insert_with(|| s.metal_mol_m2.clone());
+                    if let Some(m) = m.get_mut(k) {
+                        *m = (q - p.j * dt / FARADAY_C_PER_MOL).max(0.0);
+                    }
+                }
+            }
+        }
+        for k in grid.first_pos()..grid.n() {
+            if w(k) <= sides.overcharge.oxidation_onset_v {
+                continue;
+            }
+            let t = sys.transport(u[NVAR * k + CE], k);
+            if let Some((p, _)) = sys.outlet(u, &t, k) {
+                ox -= p.j * sides.pos.a_s * sides.area_m2 * grid.h[k];
+            }
+        }
+    }
+    if let Some(m) = metal {
+        s.metal_mol_m2 = m;
+    }
+    if ox != 0.0 {
+        s.oxidised_mol -= ox * dt / FARADAY_C_PER_MOL;
+    }
+    (dep, ox)
+}
+
 /// What a plating cell's step produced, beyond the end-of-step solve.
 struct Marched {
+    /// The electrolyte's oxidation \[A, `<= 0`\] at the end of the step and its mean over it.
+    i_ox: (f64, f64),
     /// The last sub-step's solve, its tangent replaced by the whole step's
     /// (`dV_end/di` through every sub-step), and `converged` only if every sub-step was.
     solved: Solved,
@@ -2078,8 +2536,9 @@ fn march(
     let mut last: Option<Solved> = None;
     let mut dv_di = 0.0;
     let mut any_plated = false;
+    let (mut i_ox_end, mut i_ox_sum) = (0.0, 0.0);
     for _ in 0..n_sub {
-        let setup = setup_for(s, spm, dfn, sides, grid, h);
+        let mut setup = setup_for(s, spm, dfn, sides, grid, h);
         let mut solved = solve(s, &setup, i_p, h);
         converged &= solved.converged;
         // A failed reaction solve is solved again without the reaction (above). The stores
@@ -2091,6 +2550,8 @@ fn march(
             s.plating.take()
         };
         if set_aside.is_some() {
+            // Past full too: neither an edge nor an outlet, by [`solve_or_set_aside`]'s rule.
+            setup.edges = false;
             solved = solve(s, &setup, i_p, h);
         }
         in_range &= surfaces_in_range(&setup, &solved.u);
@@ -2130,6 +2591,8 @@ fn march(
                 }
             }
         }
+        i_ox_end = book_outlets(s, &setup, &solved.u, i_p, h).1;
+        i_ox_sum += i_ox_end;
         commit(s, &setup, &solved);
         let i_pl = plating_current_a(&rates, sides, grid);
         let x = bulk_stoich(&s.c_neg, spm.negative.c_max_mol_per_m3);
@@ -2143,6 +2606,7 @@ fn march(
         solved.r_tangent = floor_r(-dv_di + sides.r_contact);
     }
     Marched {
+        i_ox: (i_ox_end, i_ox_sum / n_sub as f64),
         solved,
         in_range,
         heat_end_w: heat_end,
@@ -2217,6 +2681,13 @@ fn sub_step_sensitivity(
             Region::Sep => continue,
         };
         let dc0 = zero_flux(prof, side);
+        if let Some((j_e, ..)) = sys.held(u, &tr[i], i) {
+            // r_j = j − j_e, j_e = (c_edge − c0)/β, or a constant zero.
+            if let Some(part) = sys.particle(i).filter(|_| j_e != 0.0) {
+                rhs[NVAR * i + JJ] -= dc0 / part.beta;
+            }
+            continue;
+        }
         let k = sys.kinetics(u, &tr[i], i);
         let sh = math::sinh(k.arg);
         let ch = math::cosh(k.arg);
@@ -2349,7 +2820,22 @@ fn raw_soc(s: &DfnState, spm: &SpmParams) -> f64 {
     let x = bulk_stoich(&s.c_neg, e.c_max_mol_per_m3);
     match plated_shift(s, spm) {
         Some((rev, _)) => cell_window_fraction_neg(s, spm, x + rev),
+        None if s.metal_mol_m2.iter().any(|&q| q > 0.0) => {
+            cell_window_fraction_neg(s, spm, x + metal_stoich(&s.metal_mol_m2, spm))
+        }
         None => cell_window_fraction_neg(s, spm, x),
+    }
+}
+
+/// Metal held per negative node, `q` \[mol/m²\], as the stoichiometry it would be in the
+/// graphite; see [`plated_shift`] for the conversion.
+#[must_use]
+fn metal_stoich(q: &[f64], spm: &SpmParams) -> f64 {
+    let e = &spm.negative;
+    if q.is_empty() {
+        0.0
+    } else {
+        3.0 * (q.iter().sum::<f64>() / q.len() as f64) / (e.particle_radius_m * e.c_max_mol_per_m3)
     }
 }
 
@@ -2363,16 +2849,10 @@ fn raw_soc(s: &DfnState, spm: &SpmParams) -> f64 {
 #[must_use]
 fn plated_shift(s: &DfnState, spm: &SpmParams) -> Option<(f64, f64)> {
     let pl = s.plating.as_ref()?;
-    let e = &spm.negative;
-    let to_stoich = |q: &[f64]| {
-        if q.is_empty() {
-            0.0
-        } else {
-            3.0 * (q.iter().sum::<f64>() / q.len() as f64)
-                / (e.particle_radius_m * e.c_max_mol_per_m3)
-        }
-    };
-    Some((to_stoich(&pl.reversible_mol_m2), to_stoich(&pl.dead_mol_m2)))
+    Some((
+        metal_stoich(&pl.reversible_mol_m2, spm),
+        metal_stoich(&pl.dead_mol_m2, spm),
+    ))
 }
 
 /// The dead plated lithium as a share of the fresh electrodes' window, `δx_dead/Δx`, or `None`
@@ -2542,6 +3022,13 @@ pub(crate) fn start_film(s: &mut DfnState, l0_m: f64) {
 /// is the node's surface OCP, as on the `Spm`; under current the two models part, because
 /// the `Spm` reads `U_n + η_n` with its film lumped outside (recorded in the slice D note).
 ///
+/// # No more lithium than the node holds
+/// A tick stops at the lithium its particle's emptiest shell has. The potential includes the
+/// film's own drop, so on a hard cold charge a thick film raises its own growth, exponentially: one
+/// 10 s tick grew the separator node's from 1.3 µm to 3e5 m, on a converged step, and took 1e11
+/// times the particle's capacity out of it (−10 °C, 2C). The bound is conservation, not a model
+/// of that charge; short of it nothing changes (`docs/plans/phase-13-slice-c-dfn.md`).
+///
 /// # Where the lithium comes from
 /// Node `i`'s film takes `Z·δL_i·A_neg/(n·V̄)` moles, from every shell of that node's
 /// particle alike — the `Spm`'s rule, node by node. Each node's lithium is booked at that
@@ -2579,11 +3066,18 @@ pub(crate) fn grow_film(
         let Some(l) = s.film_thickness_m.as_mut().and_then(|l| l.get_mut(node)) else {
             continue;
         };
-        let dl = film_growth_m(sei, spm.t_ref_k, temp_k, *l, dphi, dt_age);
-        *l += dl;
-        let moles = sei.li_per_sei * dl * area / sei.partial_molar_volume_m3_per_mol;
-        let dc = moles / volume;
+        let mut dl = film_growth_m(sei, spm.t_ref_k, temp_k, *l, dphi, dt_age);
         let prof = &mut s.c_neg[node];
+        let mut moles = sei.li_per_sei * dl * area / sei.partial_molar_volume_m3_per_mol;
+        let mut dc = moles / volume;
+        let held = prof.iter().copied().fold(f64::INFINITY, f64::min).max(0.0);
+        // An overflowed growth, infinite or NaN, is bounded too.
+        if dc.is_nan() || dc > held {
+            dc = held;
+            moles = dc * volume;
+            dl = moles * sei.partial_molar_volume_m3_per_mol / (sei.li_per_sei * area);
+        }
+        *l += dl;
         for c in prof.iter_mut() {
             *c -= dc;
         }
@@ -2939,8 +3433,8 @@ pub(crate) fn probe_at(
         let mut copy = s.clone();
         march(&mut copy, spm, dfn, &sides, &grid, i_p, dt).solved
     } else {
-        let setup = setup_for(s, spm, dfn, &sides, &grid, dt);
-        solve(s, &setup, i_p, dt)
+        let mut setup = setup_for(s, spm, dfn, &sides, &grid, dt);
+        solve_or_set_aside(s, &mut setup, i_p, dt)
     };
     let (v, r) = past_edge(
         spm,
@@ -3176,9 +3670,16 @@ pub(crate) fn heat_w(s: &DfnState, spm: &SpmParams, i: f64, v_terminal: f64) -> 
 ///
 /// Returns the SOC-clamp flags on [`crate::ecm::coulomb_step`]'s contract, plus
 /// [`EventFlags::SOLVE_UNCONVERGED`] if this cell's own Newton hit [`NEWTON_ITER_CAP`]
-/// without meeting [`NEWTON_TOL`], and a heat correction \[V\] (below). No concentration is ever clamped: an overcharged
-/// particle keeps the lithium it was pushed, so the flag says the *readout* left its
-/// window rather than that state was discarded.
+/// without meeting [`NEWTON_TOL`], and a heat correction \[V\] (below). The last value is what
+/// the outlets past full carried over the step \[A·s, `<= 0` charging\]: `(deposition, oxidation)`.
+///
+/// # Past full
+/// Since Phase 13 slice C (`docs/plans/phase-13-slice-c-dfn.md`) no node's particle is charged
+/// past its edge: the negative's surface stops at full and the positive's at empty, node by node
+/// inside the one solve ([`System::held`]), and the rest deposits as metal at the full negative
+/// (or plates, on a cell running that reaction) or oxidises the electrolyte at the positive,
+/// which also runs by potential above its onset. [`EventFlags::SOC_CLAMPED_HIGH`] says the
+/// *readout* left its window or an outlet carried charge.
 ///
 /// # Past empty
 /// Since `docs/plans/porous-reversal.md` the solid carries no more than the current that takes
@@ -3227,10 +3728,11 @@ pub(crate) fn advance(
     eff_r0_factor: f64,
     eff_capacity_ah: f64,
     v_node: f64,
-) -> (EventFlags, f64, f64, (f64, f64), f64) {
+) -> (EventFlags, f64, f64, (f64, f64), f64, (f64, f64)) {
     let mut flags = EventFlags::empty();
+    let nothing = (0.0, 0.0);
     if dt.is_nan() || dt <= 0.0 {
-        return (flags | soc_flags(s, spm), 0.0, 0.0, (0.0, 0.0), 0.0);
+        return (flags | soc_flags(s, spm), 0.0, 0.0, nothing, 0.0, nothing);
     }
     let sides = Sides::new(spm, dfn, s.temp_k, eff_r0_factor, eff_capacity_ah);
     let grid = Grid::of(spm, dfn, &sides, s);
@@ -3238,7 +3740,7 @@ pub(crate) fn advance(
         // Only reachable from a hand-edited snapshot; `step` may not panic, so a grid that
         // does not describe the state it came from does nothing rather than indexing off
         // the end of it.
-        return (flags | soc_flags(s, spm), 0.0, 0.0, (0.0, 0.0), 0.0);
+        return (flags | soc_flags(s, spm), 0.0, 0.0, nothing, 0.0, nothing);
     }
     // The same division [`probe_at`] read the curve with: `(i, 0.0)` inside the window.
     let edge = current_window(s, &sides, dt).map_or(f64::INFINITY, |(_, hi)| hi);
@@ -3265,7 +3767,9 @@ pub(crate) fn advance(
         .plating
         .is_some()
         .then(|| march(s, spm, dfn, &sides, &grid, i_p, dt));
-    let (solved, in_range, plating_w) = match marched {
+    // The outlets past full: the deposition, and the oxidation at the end and over the step.
+    let mut i_dep = 0.0;
+    let (solved, in_range, plating_w, i_ox) = match marched {
         Some(m) => {
             // On a reaction cell the flag is the reaction's: lithium plated on this step
             // (`docs/plans/phase-12-slice-c-health.md`). A zero-length step returned above,
@@ -3273,14 +3777,21 @@ pub(crate) fn advance(
             if m.plated {
                 flags |= EventFlags::PLATING_RISK;
             }
-            (m.solved, m.in_range, Some((m.heat_end_w, m.heat_mean_w)))
+            (
+                m.solved,
+                m.in_range,
+                Some((m.heat_end_w, m.heat_mean_w)),
+                m.i_ox,
+            )
         }
         None => {
-            let setup = setup_for(s, spm, dfn, &sides, &grid, dt);
-            let solved = solve(s, &setup, i_p, dt);
+            let mut setup = setup_for(s, spm, dfn, &sides, &grid, dt);
+            let solved = solve_or_set_aside(s, &mut setup, i_p, dt);
             let in_range = surfaces_in_range(&setup, &solved.u);
+            let (dep, ox) = book_outlets(s, &setup, &solved.u, i_p, dt);
             commit(s, &setup, &solved);
-            (solved, in_range, None)
+            i_dep = dep;
+            (solved, in_range, None, (ox, ox))
         }
     };
     if !solved.converged {
@@ -3326,15 +3837,47 @@ pub(crate) fn advance(
         Some((end, mean)) => (rev_w + end, rev_at(u_end) + mean),
         None => (rev_w, rev_w),
     };
-    let flags = flags | soc_flags(s, spm);
+    // The outlets past full, booked as the other porous models book them: deposited lithium is
+    // metal at 0 V, `I_dep·U_n` as plating's; the oxidation takes nothing out of the positive,
+    // so what `i·(U_eq − V)` counts as stored there is heat, `−I_ox·U_p`. The instant in the
+    // stored-energy form, the mean in the form `U(T)` splits into with an entropy coefficient.
+    let outlets = i_dep != 0.0 || i_ox.1 != 0.0;
+    let (rev_w, out_mean) = if outlets {
+        let x = bulk_stoich(&s.c_neg, spm.negative.c_max_mol_per_m3);
+        let y = bulk_stoich(&s.c_pos, spm.positive.c_max_mol_per_m3);
+        let at = |e: &ElectrodeParams, z: f64| ocp_at(e, z, s.temp_k, spm.t_ref_k);
+        let stored = |e: &ElectrodeParams, z: f64| energy_potential(e, z, spm.t_ref_k);
+        let end = i_dep * stored(&spm.negative, x) - i_ox.0 * stored(&spm.positive, y);
+        let mean = if entropic {
+            i_dep * at(&spm.negative, x) - i_ox.1 * at(&spm.positive, y)
+        } else {
+            i_dep * stored(&spm.negative, x) - i_ox.1 * stored(&spm.positive, y)
+        };
+        (rev_w + end, mean)
+    } else {
+        (rev_w, 0.0)
+    };
+    let outlet_as = (i_dep * dt, i_ox.1 * dt);
+    let mut flags = flags | soc_flags(s, spm);
+    if i_dep < 0.0 || i_ox.1 < 0.0 {
+        flags |= EventFlags::SOC_CLAMPED_HIGH;
+    }
     if !entropic {
         // The end alone, for the instant and for the step (`docs/plans/dfn-end-of-step-heat.md`).
         return (
             flags,
             at_end - (u_start - v_node),
             at_end - (u_start - v_node),
-            (rev_w, rev_mean),
+            (
+                rev_w,
+                if outlets {
+                    rev_mean + out_mean
+                } else {
+                    rev_mean
+                },
+            ),
             0.0,
+            outlet_as,
         );
     }
     // With an entropy coefficient the step's heat splits: the irreversible part still read at
@@ -3346,17 +3889,16 @@ pub(crate) fn advance(
         bulk_stoich(&s.c_neg, spm.negative.c_max_mol_per_m3),
         bulk_stoich(&s.c_pos, spm.positive.c_max_mol_per_m3),
     );
-    (
-        flags,
-        at_end - (u_start - v_node),
-        (u_end_t - v_end) - (u_start - v_node),
-        (
-            rev_w,
-            match plating_w {
-                Some((_, mean)) => rev_at(u_end_t) + mean,
-                None => rev_at(u_end_t),
-            },
-        ),
+    let rev_mean = match plating_w {
+        Some((_, mean)) => rev_at(u_end_t) + mean,
+        None => rev_at(u_end_t),
+    };
+    let reversible = if outlets {
+        // Each electrode's at the current its particles carried; the outlets carry none.
+        -s.temp_k
+            * ((i_p - i_ox.1) * entropic_mean(&spm.positive, bulk_start.1, bulk_end.1)
+                - (i_p - i_dep) * entropic_mean(&spm.negative, bulk_start.0, bulk_end.0))
+    } else {
         crate::spm::entropic_mean_w(
             &spm.negative,
             &spm.positive,
@@ -3364,7 +3906,22 @@ pub(crate) fn advance(
             i_p,
             (bulk_start.0, bulk_end.0),
             (bulk_start.1, bulk_end.1),
+        )
+    };
+    (
+        flags,
+        at_end - (u_start - v_node),
+        (u_end_t - v_end) - (u_start - v_node),
+        (
+            rev_w,
+            if outlets {
+                rev_mean + out_mean
+            } else {
+                rev_mean
+            },
         ),
+        reversible,
+        outlet_as,
     )
 }
 
@@ -3414,10 +3971,7 @@ fn soc_flags(s: &DfnState, spm: &SpmParams) -> EventFlags {
 /// the same two functions the solve does.
 #[doc(hidden)]
 pub mod probe {
-    use super::{
-        particle_map, Band, DfnParams, DfnState, Grid, Particle, Sides, SpmParams, System,
-        Transport, NVAR,
-    };
+    use super::{Band, DfnParams, DfnState, Grid, Sides, SpmParams, System, Transport, NVAR};
 
     /// The two health multipliers a cell carries into a solve.
     ///
@@ -3459,6 +4013,23 @@ pub mod probe {
         dt: f64,
         h_rel: f64,
     ) -> (usize, Vec<f64>, Vec<f64>) {
+        jacobian_pair_as(s, spm, dfn, health, i, dt, h_rel, false)
+    }
+
+    /// [`jacobian_pair`] with the reaction rows solved for the potential
+    /// (`potential_rows`), the form a solve near a charge edge takes.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn jacobian_pair_as(
+        s: &DfnState,
+        spm: &SpmParams,
+        dfn: &DfnParams,
+        health: Health,
+        i: f64,
+        dt: f64,
+        h_rel: f64,
+        potential_rows: bool,
+    ) -> (usize, Vec<f64>, Vec<f64>) {
         let sides = Sides::new(
             spm,
             dfn,
@@ -3467,16 +4038,7 @@ pub mod probe {
             health.eff_capacity_ah,
         );
         let grid = Grid::of(spm, dfn, &sides, s);
-        let parts_neg: Vec<Particle> = s
-            .c_neg
-            .iter()
-            .map(|c| particle_map(c, &spm.negative, sides.neg.d_s, sides.kappa, dt))
-            .collect();
-        let parts_pos: Vec<Particle> = s
-            .c_pos
-            .iter()
-            .map(|c| particle_map(c, &spm.positive, sides.pos.d_s, sides.kappa, dt))
-            .collect();
+        let (parts_neg, parts_pos) = super::particles(s, &sides, dt);
         let sys = System {
             grid: &grid,
             dfn,
@@ -3490,6 +4052,9 @@ pub mod probe {
             film: super::Film::of(s, &sides),
             electrolyte: super::electrolyte_ratio(dfn, sides.temp_k),
             plating: super::Plating::of(s, dfn),
+            edges: true,
+            potential_rows,
+            metal: &s.metal_mol_m2,
         };
         let m = NVAR * grid.n();
         let mut u = s.u.clone();

@@ -186,10 +186,9 @@ and double as the scenario file format.
   What neither porous model covers is the `Dfn` past its rate limit: from 3 C up, at its own
   cut-off, the positive electrode is pinched — full particles where there is electrolyte, no
   electrolyte where there is room — and the solve fails or converges on a particle surface
-  past full, which `SURFACE_OUT_OF_RANGE` flags without changing a value (ROADMAP H8) — as
-  it does on the `Dfn` and the many-particle cell charged on past full. See
+  past full, which `SURFACE_OUT_OF_RANGE` flags without changing a value (ROADMAP H8). See
   `docs/plans/porous-reversal.md` and `docs/plans/dfn-electrolyte-limit.md`.
-- **Past full** (Phase 13, the `Spm` and the many-particle cell so far): each particle carries no more charge
+- **Past full** (Phase 13, all three porous models): each particle carries no more charge
   than takes it to its own edge — the negative's surface or bulk to `c_max`, the positive's to
   empty — and the rest goes to an outlet named in `[spm.overcharge]`: lithium deposited as metal
   at the full negative (Phase 12's law, counted from the lower of 0 V and the full graphite's
@@ -204,7 +203,10 @@ and double as the scenario file format.
   carried charge. On the many-particle cell each positive particle has its own edge, re-divided every
   sub-step: a held particle's surplus goes to its neighbours, and to the electrolyte only past its
   onset or with every particle held. An exposed LFP cell sheds a 1C or 3C overcharge's heat; 5C
-  ignites. See `docs/plans/phase-13-past-full.md` and `docs/plans/phase-13-slice-b-ensemble.md`.
+  ignites. On the `Dfn` the edge is per node, read off the node's potential inside the one solve; a step
+  that starts at an edge solves the reaction rows for the potential (the same root, without the trap
+  beside full that stalled a discharge after a cold hold), and metal strips by its own law, so after a
+  3C overcharge some outlasts the next discharge (`docs/plans/phase-13-slice-c-dfn.md`). See `docs/plans/phase-13-past-full.md` and `docs/plans/phase-13-slice-b-ensemble.md`.
 - **Charge acceptance** (optional, `[charge_acceptance]`): above `soc_onset` the cell stores
   a linearly falling share `η = (1 − soc)/(1 − soc_onset)` of a charging current and turns
   the rest into heat — oxygen evolution on a nickel electrode. Integrated in closed form
@@ -488,7 +490,7 @@ soc_onset = 0.985            # above this the accepted share falls linearly to 0
 #   [spm.overcharge]  REQUIRED with [spm] (Phase 13): the electrolyte's oxidation onset, exchange
 #                 current and transfer coefficient, and the deposition law's rate constant and
 #                 transfer coefficient — what a porous cell does with charge past its particles'
-#                 edges. Read by the Spm and the many-particle cell; every key required, unknown keys refused
+#                 edges. Read by all three porous models; every key required, unknown keys refused
 #   [dfn.plating] lithium plating as a reaction (Phase 12): rate constant, transfer coefficient,
 #                 dead share, dendrite hazard per dead A.h. Read ONLY by a Dfn pack whose
 #                 AgingConfig::plating is Reaction;
@@ -650,8 +652,8 @@ the previous one's tests pass.
   hour, its first hold step flagged by the cells' own solves after the one-hour charge overfilled
   them (`dfn-hold-past-edge.md`, accepted by the owner); C (health, flags, the dendrite short, v30)
   built 2026-10-18 (`phase-12-slice-c-health.md`): a one-minute, 4.3 mV stripping step after a cold
-  charge's constant-current leg, and — older than the slice — a cold 4.2 V hold that leaves the `Dfn`
-  unable to converge the discharge after it (`dfn-cold-hold.md`, diagnosed, not fixed); D (the lesson,
+  charge's constant-current leg, and — older than the slice — a cold 4.2 V hold that left the `Dfn`
+  unable to converge the discharge after it (`dfn-cold-hold.md`, fixed by Phase 13 slice C); D (the lesson,
   guided-path steps 41–44, a `plated` readout, `WASM_API_VERSION` 11) built 2026-10-19
   (`phase-12-slice-d-lesson.md`), its cold charges stopping just under 4.2 V with no hold, by the
   owner's decision, after a fix its measurements found first (`plating-unconverged-runaway.md`); a
@@ -669,7 +671,9 @@ the previous one's tests pass.
   first after the owner kept the early past-full warning), the cost missed (+7–10 % on an `Spm` step
   inside the window, trimmed to +2 % on 2026-12-23). Slice B (the many-particle cell, v32) built and
   scored 2026-12-23 (`docs/plans/phase-13-slice-b-ensemble.md`): nine of eleven met, runaway only at
-  5C on an exposed LFP cell; slice C (the `Dfn`) next.
+  5C on an exposed LFP cell. Slice C (the `Dfn`, v33) built and scored the same day
+  (`docs/plans/phase-13-slice-c-dfn.md`): ten of eleven met, runaway at 1C and 3C, and slice D's cold
+  hold converges with it. Slice E, the lesson, next.
 - **Phases 14 and later** are proposed, not scheduled, in `docs/ROADMAP.md`, which also
   lists every hurdle the plan documents record as open, with what each costs. Read it
   before starting anything that is not a slice against an existing phase's recipe.

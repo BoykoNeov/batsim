@@ -344,10 +344,11 @@ where the rest-OCV gate refused to correct.
   engine reached −1.26 of a stoichiometry), a rested over-drained cell reads its floor
   (0.00 V, was 1.10), and the energy ledger closes linearly in `dt` (the old engine's was
   ~16 kJ out at any step length).
-* **A `Dfn` has no physics past FULL within a step — the `Spm` has, since Phase 13 slice A
-  (2026-10-20, v31, `phase-13-past-full.md`), and the many-particle cell since slice B (2026-12-23,
-  v32, `phase-13-slice-b-ensemble.md`): their particles stop at their edges and
-  the rest deposits as metal or oxidises the electrolyte; what follows is the history.** Once a step would drive a particle's
+* ~~**No porous model has physics past FULL within a step.**~~ — **closed 2026-12-23** by Phase 13:
+  the `Spm` (slice A, v31, `phase-13-past-full.md`), the many-particle cell (B, v32,
+  `phase-13-slice-b-ensemble.md`) and the `Dfn` (C, v33, `phase-13-slice-c-dfn.md`) stop their
+  particles at their edges and the rest deposits as metal or oxidises the electrolyte; what follows is
+  the history. Once a step would drive a particle's
   surface past `c_max`, the clamp holds it at the edge and `V(i)` goes flat.
   `spm::current_window` states that range in closed form, and since 2026-09-30
   (`spm-pack-window.md`) the `Spm` also declares a range to the pack — that surface range
@@ -366,12 +367,19 @@ where the rest-OCV gate refused to correct.
   A cold-charge lesson that ends with a hold, then discharges, runs on it. **Diagnosed** (`dfn-cold-hold.md`):
   the surface clamp freezes a full negative node's exchange current, the hold creeps it past full, and
   the discharge stalls on the clamp's kink at a residual floor (up to 4.4e-5 on the fine grid). A taper
-  to zero at full fixed the coarse grid only and moved the overcharge tests; withdrawn; the owner chose a lesson without the hold (2026-10-18), so this stays open.
+  to zero at full fixed the coarse grid only and moved the overcharge tests; withdrawn; the owner chose a lesson without the hold (2026-10-18). **Fixed 2026-12-23** by Phase 13
+  slice C: no hold step out of range and no unconverged discharge step, on both grids.
   **Counted 2026-10-20** (`phase-13-spike.md`): pushed on past full at a constant current with the BMS
   off, every porous model stores lithium its particles cannot hold — a negative at 1.4–1.8 of `c_max`,
   a positive at −0.2 to −0.8 — and whether the cell then ignites is decided by that artifact. Phase 13,
   below; its slice A gives the `Spm` the physics (no shell outside `[0, c_max]`, the lithium book and
   the energy ledger closed, runaway at 1C and 3C by the oxidation's heat).
+* **The SEI film on the `Dfn` runs away on a hard cold charge** (found 2026-12-23,
+  `phase-13-slice-c-dfn.md`): its growth reads a potential its own drop is part of, so past a micrometre
+  or so at the separator node it feeds itself. Since Phase 13 slice C a tick stops at the lithium the
+  node holds, so the cell conserves it and stays finite (one tick used to take 1e11 times that); the
+  thickness it reaches there is still the growth law outside the storage data it was fitted to. A cell
+  the BMS protects (`t_charge_min`) does not get there.
 * ~~**A `Dfn` books the equilibrium voltage's fall across a long step as heat.**~~ —
   **closed 2026-09-23** (`dfn-end-of-step-heat.md`): the heat is read at the end of the
   step off the cell's own solve, for the report and the network both (1.03 K against
@@ -804,7 +812,9 @@ seven of eight predictions met, the first after the owner kept the early past-fu
 eighth, cost, missed (+7–10 % on an `Spm` step inside the window), trimmed to +2 % on 2026-12-23.
 Slice B (the many-particle cell, v32) built and scored 2026-12-23 (`phase-13-slice-b-ensemble.md`):
 nine of eleven met; an exposed LFP cell sheds a 1C or 3C overcharge's heat and ignites at 5C. Slice C
-(the `Dfn`) next.
+(the `Dfn`, v33) built and scored the same day (`phase-13-slice-c-dfn.md`): ten of eleven met, runaway
+at 1C and 3C, and the cold hold (slice D) converges with it; missed, a 3 % cost on a charging step. After
+a 3C overcharge some of the metal outlasts the next discharge. Slice E, the lesson, not started.
 
 *Exit (provisional).* On each porous model, a BMS-off constant-current overcharge keeps every
 particle concentration inside `[0, c_max]`, refuses what they cannot take, closes the lithium and

@@ -468,6 +468,70 @@ fn a_filmed_reaction_cell_grows_the_same_multiplier() {
     );
 }
 
+/// A filmed reaction cell charged hard in the cold stays finite, and so does the rest after it.
+///
+/// The film's growth reads a potential its own drop is part of, so a film grown thick at the
+/// separator node feeds itself. Until Phase 13 slice C one tick of it took 1e11 times that node's
+/// lithium at −10 °C 2C, on a converged step; the 566 steps after the first failure stayed finite
+/// by luck, and with the charge edges in the solve they did not. Now a tick stops at what the node
+/// holds. Steps whose electrolyte has run dry may still not converge, and say so.
+#[test]
+fn a_filmed_cold_fast_charge_stays_finite() {
+    let q = chem().cell.capacity_ah;
+    let cases = [(-10.0, 2.0), (-10.0, 1.5), (0.0, 2.0)];
+    std::thread::scope(|sc| {
+        for (temp_c, rate) in cases {
+            sc.spawn(move || {
+                let t = kelvin(temp_c);
+                let mut cfg = config(recommended(), PlatingModel::Reaction, 0.6, t);
+                cfg.aging = Some(AgingConfig {
+                    calendar: CalendarModel::Film,
+                    plating: PlatingModel::Reaction,
+                    ..AgingConfig::default()
+                });
+                let mut p = Pack::new(&cfg, chem()).expect("builds");
+                let mut unconverged = (0, 0);
+                for k in 0..700 {
+                    let d = if k < 600 {
+                        Demand::Current(-rate * q)
+                    } else {
+                        Demand::Rest
+                    };
+                    let tel = p.step(1.0, d, &env(t));
+                    let u = u32::from(tel.flags.contains(EventFlags::SOLVE_UNCONVERGED));
+                    if k < 600 {
+                        unconverged.0 += u;
+                    } else {
+                        unconverged.1 += u;
+                    }
+                    assert!(
+                        tel.v_terminal.abs() < 20.0,
+                        "{temp_c} C {rate}C step {k}: {} V",
+                        tel.v_terminal
+                    );
+                }
+                // Reads every number of the state: a non-finite one is a `null` and fails here.
+                let s = dfn_state(&p);
+                let c_max = chem().spm.unwrap().negative.c_max_mol_per_m3;
+                let least = s
+                    .c_neg
+                    .iter()
+                    .flatten()
+                    .fold(f64::INFINITY, |a, &c| a.min(c));
+                println!(
+                    "{temp_c} C {rate}C: unconverged {} on the charge, {} on the rest; emptiest \
+                     shell {:.2e}",
+                    unconverged.0,
+                    unconverged.1,
+                    least / c_max
+                );
+                assert_eq!(unconverged.0, 0, "{temp_c} C {rate}C");
+                assert!(least > -1.0e-3 * c_max, "{least}");
+            });
+        }
+    });
+}
+
 // --- the dendrite short ----------------------------------------------------------------------
 
 /// Prediction 10 (i) and (ii): with no tick inside the charge, the accumulator holds exactly the
