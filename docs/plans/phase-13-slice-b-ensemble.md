@@ -109,7 +109,10 @@ are what they print, on the shipped LFP cell, 20 particles, σ 0.2, seed 9.
 8. **Met**, and the 1 h discharge that was not barred converged too: 0 unconverged of 36 steps.
 9. **Met**, at 1, 5, 37.5 and 300 s, charging, resting and discharging; and a read where no time passes
    after each reads the step's own voltage to 1 µV.
-10. **Met.** COST
+10. **Met, on a loaded box.** 1C at 1 s steps from half full, 20 particles, best of two rounds of seven,
+    the commit before the slice against this one: 142.9 → 142.6 µs per step discharging, 133.5 →
+    137.2 µs charging (+3 %), the voltages identical. Four cores were shared with a test suite; a
+    quiet reading is owed.
 11. **Met.** 3.838 V at 1C, 0.73 V under the onset.
 
 **Also measured.** The LG M50 as twenty particles reaches the onset *before* its particles are empty
